@@ -1,0 +1,500 @@
+"""定时检索：按题目定期去抖音、小红书、B 站搜内容，整理正文、视频文字稿和图中文字
+
+只用标准库，调用打包版 mediacrawler CLI；所有平台请求仍由 CLI 内的 pacing 节流
+- 题目在 <根目录>/题目.json，自己编辑；物料按 题目/平台/作品 归档，每个题目有索引，根目录有汇总
+- 节奏：每个平台一个速度档（每批取几条），干净跑两批升一档；被要求验证立刻停这个平台，
+  退两档并记下天花板，之后最多升到天花板前一档；批与批之间、命令与命令之间的间隔有长有短
+- 前 8 批每 30 到 60 分钟一批，方便观察；之后每 1.5 到 4 小时一批，深夜休息
+
+用法：
+  python scripts/topic_runner.py tick                 定时任务调用，没到时间就直接退出
+  python scripts/topic_runner.py now [--platform dy]  立刻跑一批，不看时间
+  python scripts/topic_runner.py report               只重写汇总
+  python scripts/topic_runner.py install / uninstall  挂上或摘掉 launchd 定时任务（每 15 分钟检查一次）
+"""
+import argparse
+import fcntl
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(os.environ.get('TOPIC_ROOT') or Path.home() / 'Downloads' / 'MediaCrawler-检索')
+RUN_DIR = ROOT / '_运行'
+CONFIG = ROOT / '题目.json'
+STATE = RUN_DIR / 'state.json'
+LOG = RUN_DIR / 'runs.jsonl'
+REPORT = ROOT / '汇总.md'
+APP_CLI = Path('/Applications/MediaCrawler Studio.app/Contents/Resources/mediacrawler/mediacrawler')
+REPO = Path(__file__).resolve().parents[1]
+LABEL = 'com.tobe.mediacrawler-topics'
+PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
+
+NAMES = {'dy': '抖音', 'xhs': '小红书', 'bili': 'B 站'}
+# 每批每个平台取几条；第 1 档远低于 10 分钟额度
+LEVELS = [5, 8, 12, 16, 20, 25]
+EARLY_BATCHES = 8
+RISK = {'SEARCH_VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'VERIFICATION_REQUIRED'}
+LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
+
+DEFAULT_CONFIG = {
+    'platforms': ['dy', 'xhs', 'bili'],
+    # 这几个小时内不开新批次，像人一样休息；不想休息就改成 []
+    'quiet_hours': [2, 7],
+    # 每批每个平台最多给几条没有平台字幕的视频做语音转写，转写吃 CPU
+    'transcribe_without_subtitles': 2,
+    'topics': [
+        {'name': '大理旅行', 'keywords': ['大理 12月 攻略', '大理 住宿 推荐', '洱海 骑行 路线'], 'platforms': ['dy', 'xhs', 'bili']},
+        {'name': '露营入门', 'keywords': ['露营 新手 装备清单', '冬季露营 保暖'], 'platforms': ['dy', 'xhs', 'bili']},
+    ],
+}
+
+
+def now():
+    return time.time()
+
+
+def stamp(seconds=None):
+    return datetime.fromtimestamp(seconds or now()).strftime('%m-%d %H:%M')
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.replace(path)
+
+
+def log(event, **detail):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps({'time': datetime.now().isoformat(timespec='seconds'), 'event': event, **detail}, ensure_ascii=False) + '\n')
+
+
+def notify(message):
+    # 登录掉了、被要求验证这类要人处理的事，弹一条系统通知
+    script = f'display notification {json.dumps(message, ensure_ascii=False)} with title "MediaCrawler 检索"'
+    subprocess.run(['osascript', '-e', script], capture_output=True)
+
+
+def cli_command():
+    override = os.environ.get('MEDIACRAWLER_CLI')
+    if override:
+        return [override]
+    if APP_CLI.exists():
+        return [str(APP_CLI)]
+    return [str(REPO / '.venv' / 'bin' / 'mediacrawler')]
+
+
+def run_cli(args, timeout):
+    """返回 (退出码, stdout, 错误 JSON)；CLI 的错误在 stderr 最后一行 JSON"""
+    try:
+        result = subprocess.run(cli_command() + args, capture_output=True, text=True, timeout=timeout + 120)
+    except subprocess.TimeoutExpired:
+        return 6, '', {'code': 'TASK_TIMEOUT'}
+    error = {}
+    for line in reversed(result.stderr.splitlines()):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                error = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if result.returncode and not error:
+        error = {'code': 'EXIT_' + str(result.returncode), 'message': result.stderr.strip()[-300:]}
+    return result.returncode, result.stdout, error
+
+
+def parse_lines(text):
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        rows.extend(value if isinstance(value, list) else [value])
+    return rows
+
+
+def pause(short=False):
+    """命令之间像人一样停一下：多数几十秒，偶尔停好几分钟"""
+    if os.environ.get('TOPIC_FAST'):
+        return
+    seconds = random.lognormvariate(math.log(25 if short else 45), 0.6)
+    if not short and random.random() < 0.12:
+        seconds += random.uniform(150, 360)
+    time.sleep(min(seconds, 600))
+
+
+def safe_name(text, limit=28):
+    text = re.sub(r'[\\/:*?"<>|\n\r\t#]+', ' ', text or '').strip()
+    return (text[:limit].strip() or '无标题')
+
+
+def fresh_state():
+    return {'batches': 0, 'next_run_at': 0, 'platforms': {}, 'cursors': {}, 'rotation': {}, 'items': {}, 'incidents': []}
+
+
+def platform_state(state, platform):
+    return state['platforms'].setdefault(platform, {
+        'level': 0, 'ceiling': None, 'ceiling_at': None, 'streak': 0, 'failures': 0, 'empty': 0,
+        'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None,
+    })
+
+
+def topics_for(config, platform):
+    return [topic for topic in config.get('topics', []) if platform in topic.get('platforms', config.get('platforms', []))]
+
+
+def pick_query(state, config, platform):
+    """题目轮流来；题目里的关键词轮流翻页，翻到底的关键词跳过，全翻完就从头再来"""
+    topics = topics_for(config, platform)
+    if not topics:
+        return None
+    rotation = state['rotation']
+    index = rotation.get(platform, 0)
+    rotation[platform] = index + 1
+    topic = topics[index % len(topics)]
+    keywords = topic.get('keywords') or [topic['name']]
+    key = f'{platform}|{topic["name"]}'
+    start = rotation.get(key, 0)
+    rotation[key] = start + 1
+    for offset in range(len(keywords)):
+        keyword = keywords[(start + offset) % len(keywords)]
+        cursor = state['cursors'].get(f'{key}|{keyword}')
+        if cursor != 'end':
+            return topic, keyword, cursor
+    for keyword in keywords:
+        state['cursors'].pop(f'{key}|{keyword}', None)
+    return topic, keywords[start % len(keywords)], None
+
+
+def item_folder(topic, record):
+    published = (record.get('publishedAt') or '')[:10] or datetime.now().strftime('%Y-%m-%d')
+    short = record['id'].split(':')[-1][-8:]
+    return ROOT / safe_name(topic['name'], 40) / NAMES[record['platform']] / f'{published} {safe_name(record.get("title"))} {short}'
+
+
+def write_item(folder, topic, keyword, record):
+    folder.mkdir(parents=True, exist_ok=True)
+    save_json(folder / 'item.json', record)
+    stats = record.get('statistics') or {}
+    lines = [f'# {record.get("title") or "无标题"}', '',
+             f'- 平台：{NAMES.get(record["platform"], record["platform"])} · {record.get("contentType") or ""}',
+             f'- 作者：{record.get("author") or "未知"}',
+             f'- 发布：{(record.get("publishedAt") or "未知")[:16].replace("T", " ")}',
+             f'- 点赞：{stats.get("likes", record.get("likes", "未知"))}',
+             f'- 链接：{record.get("url") or ""}',
+             f'- 来自：{topic["name"]} / {keyword}', '', '## 正文', '', (record.get('text') or '（没有正文）').strip(), '']
+    (folder / '正文.md').write_text('\n'.join(lines), encoding='utf-8')
+
+
+def clock(seconds):
+    seconds = int(seconds or 0)
+    return f'{seconds // 60:02d}:{seconds % 60:02d}'
+
+
+def enrich(state, platform, records, config):
+    """视频转文字（有平台字幕直接用，没有的每批只转几条）、图文帖识别图中文字"""
+    videos = [r for r in records if r.get('contentType') == 'video']
+    with_subtitles = [r for r in videos if (r.get('subtitles') or {}).get('status') == 'available']
+    without = [r for r in videos if r not in with_subtitles][: int(config.get('transcribe_without_subtitles', 2))]
+    galleries = [r for r in records if r.get('contentType') != 'video' and len(r.get('images') or []) >= 2]
+    results, stop = {}, {}
+    for kind, chosen, extra in (('transcribe', with_subtitles + without, []), ('ocr', galleries, ['--auto'])):
+        if stop:
+            break
+        if not chosen:
+            continue
+        pause(short=True)
+        with tempfile.NamedTemporaryFile('w', suffix='.json', dir=RUN_DIR, delete=False, encoding='utf-8') as stream:
+            json.dump({'items': chosen}, stream, ensure_ascii=False)
+            source = stream.name
+        try:
+            code, stdout, error = run_cli([kind, '--input', source, *extra, '--non-interactive', '--max-wait', '300'], 1800)
+        finally:
+            os.unlink(source)
+        rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id')]
+        for row in rows:
+            results.setdefault(row['id'], {})[kind] = row
+        log(kind, platform=platform, asked=len(chosen), done=sum(1 for row in rows if not row.get('code')), code=error.get('code'))
+        if error.get('code') in RISK | {'AUTH_REQUIRED'}:
+            stop = error
+    for record_id, parts in results.items():
+        meta = state['items'].get(record_id)
+        if not meta:
+            continue
+        folder = Path(meta['folder'])
+        transcript = (parts.get('transcribe') or {}).get('transcript')
+        if transcript and transcript.get('text'):
+            segments = transcript.get('segments') or []
+            body = '\n'.join(f'[{clock(s.get("start"))}] {s.get("text", "").strip()}' for s in segments) or transcript['text']
+            source = '平台字幕' if transcript.get('source') == 'subtitle' else '语音转写'
+            (folder / '文字稿.md').write_text(f'# 文字稿（{source}）\n\n{body}\n', encoding='utf-8')
+            meta['transcript'] = True
+        ocr = (parts.get('ocr') or {}).get('ocr')
+        if ocr and ocr.get('text'):
+            (folder / '图中文字.md').write_text(f'# 图中文字\n\n{ocr["text"].strip()}\n', encoding='utf-8')
+            meta['ocr'] = True
+    return results, stop
+
+
+def apply_outcome(state, platform, outcome, error, count):
+    """档位：干净两批升一档；被要求验证退两档并记天花板；连续空结果退一档；其他失败按次数加长暂停"""
+    info = platform_state(state, platform)
+    code = error.get('code') or ''
+    retry_after = int(error.get('retry_after') or 0)
+    info['last_run'] = now()
+    if outcome == 'ok':
+        info['failures'] = info['empty'] = 0
+        info['streak'] += 1
+        top = len(LEVELS) - 1 if info['ceiling'] is None else info['ceiling'] - 1
+        if info['streak'] >= 2 and info['level'] < top:
+            info['level'] += 1
+            info['streak'] = 0
+            log('level-up', platform=platform, level=info['level'] + 1)
+        return
+    info['streak'] = 0
+    if code in RISK:
+        failed_at = info['level']
+        info['level'] = max(0, failed_at - 2)
+        info['ceiling'] = failed_at if info['ceiling'] is None else min(info['ceiling'], failed_at)
+        info['ceiling_at'] = now()
+        info['paused_until'] = now() + max(retry_after, 3600)
+        info['pause_reason'] = '平台要求验证'
+        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': failed_at + 1})
+        notify(f'{NAMES[platform]}要求验证，已暂停并降速到第 {info["level"] + 1} 档')
+    elif code == 'AUTH_REQUIRED':
+        info['paused_until'] = now() + 6 * 3600
+        info['pause_reason'] = '登录失效，要重新扫码'
+        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': info['level'] + 1})
+        notify(f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码')
+    elif code in LOCAL_QUOTA:
+        info['paused_until'] = now() + max(retry_after, 600)
+        info['pause_reason'] = '本地额度用满'
+    elif code == 'PROFILE_BUSY':
+        info['pause_reason'] = '登录档案被占用，下批再试'
+    elif outcome == 'empty':
+        info['empty'] += 1
+        # 连着搜不出东西，可能是平台在悄悄限流
+        if info['empty'] >= 2:
+            info['level'] = max(0, info['level'] - 1)
+            info['empty'] = 0
+            log('level-down', platform=platform, level=info['level'] + 1, reason='连续空结果')
+    else:
+        info['failures'] += 1
+        minutes = min(30 * 2 ** (info['failures'] - 1), 8 * 60)
+        info['paused_until'] = now() + minutes * 60
+        info['pause_reason'] = f'失败 {info["failures"]} 次（{code or "未知"}），暂停 {minutes} 分钟'
+    if code not in RISK:
+        log('setback', platform=platform, code=code, outcome=outcome)
+
+
+def relax_ceiling(info):
+    # 天花板之后连续三天没再出事，允许再试一次天花板那一档
+    if info['ceiling'] is not None and info['ceiling_at'] and now() - info['ceiling_at'] > 3 * 86400:
+        info['ceiling'] = min(info['ceiling'] + 1, len(LEVELS))
+        info['ceiling_at'] = now()
+
+
+def run_platform(state, config, platform):
+    info = platform_state(state, platform)
+    if now() < info['paused_until']:
+        log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
+        return
+    relax_ceiling(info)
+    picked = pick_query(state, config, platform)
+    if not picked:
+        return
+    topic, keyword, cursor = picked
+    limit = LEVELS[info['level']]
+    args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '1500']
+    args += ['--cursor', cursor] if cursor else ['--query', keyword]
+    started = now()
+    code, stdout, error = run_cli(args, 1500)
+    payload = {}
+    try:
+        payload = json.loads(stdout) if stdout.strip() else {}
+    except ValueError:
+        pass
+    records = [r for r in payload.get('items', []) if isinstance(r, dict) and r.get('id')] if isinstance(payload, dict) else []
+    page = payload.get('page') or {} if isinstance(payload, dict) else {}
+    key = f'{platform}|{topic["name"]}|{keyword}'
+    if page.get('next_cursor'):
+        state['cursors'][key] = page['next_cursor']
+    elif page.get('has_more') is False:
+        state['cursors'][key] = 'end'
+    fresh = [r for r in records if r['id'] not in state['items']]
+    for record in fresh:
+        folder = item_folder(topic, record)
+        write_item(folder, topic, keyword, record)
+        state['items'][record['id']] = {
+            'topic': topic['name'], 'platform': platform, 'title': record.get('title') or '', 'author': record.get('author') or '',
+            'url': record.get('url') or '', 'folder': str(folder), 'collected_at': now(), 'type': record.get('contentType') or '',
+        }
+    info['collected'] += len(fresh)
+    log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
+        got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'))
+    enrich_error = {}
+    if fresh:
+        _, enrich_error = enrich(state, platform, fresh, config)
+    risk = error if error.get('code') else enrich_error
+    if risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
+        apply_outcome(state, platform, 'error', risk, len(records))
+    elif not records:
+        apply_outcome(state, platform, 'empty', {}, 0)
+    elif error.get('code') == 'PARTIAL_RESULT':
+        # 拿到了一部分，不升档也不降档
+        platform_state(state, platform)['streak'] = 0
+    else:
+        apply_outcome(state, platform, 'ok', {}, len(records))
+
+
+def in_quiet(config, moment):
+    quiet = config.get('quiet_hours') or []
+    if len(quiet) != 2:
+        return False
+    start, end = quiet
+    hour = moment.hour
+    return start <= hour < end if start < end else hour >= start or hour < end
+
+
+def schedule_next(state, config):
+    if state['batches'] < EARLY_BATCHES:
+        delay = random.uniform(30, 60) * 60
+    else:
+        delay = min(max(random.lognormvariate(math.log(2.4 * 3600), 0.3), 1.5 * 3600), 4 * 3600)
+    moment = datetime.now() + timedelta(seconds=delay)
+    if in_quiet(config, moment):
+        end = moment.replace(hour=config['quiet_hours'][1], minute=0, second=0)
+        if end <= moment:
+            end += timedelta(days=1)
+        moment = end + timedelta(minutes=random.uniform(5, 50))
+    state['next_run_at'] = moment.timestamp()
+
+
+def run_batch(state, config, only=None):
+    platforms = [p for p in config.get('platforms', []) if p in NAMES and (not only or p == only)]
+    random.shuffle(platforms)
+    log('batch-start', batch=state['batches'] + 1, platforms=platforms)
+    for index, platform in enumerate(platforms):
+        if index:
+            pause()
+        try:
+            run_platform(state, config, platform)
+        except Exception as error:  # 单个平台出错不影响其他平台，记下来早上看
+            log('crash', platform=platform, error=f'{type(error).__name__}: {error}'[:300])
+            apply_outcome(state, platform, 'error', {'code': 'SCRIPT_ERROR'}, 0)
+        save_json(STATE, state)
+    state['batches'] += 1
+    schedule_next(state, config)
+    save_json(STATE, state)
+    log('batch-end', batch=state['batches'], next_run=stamp(state['next_run_at']))
+    write_reports(state, config)
+
+
+def write_reports(state, config):
+    items = state['items']
+    day = now() - 86400
+    lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 已跑 {state["batches"]} 批 · 下一批约 {stamp(state["next_run_at"])}', '',
+             '| 平台 | 档位（每批条数） | 天花板 | 累计 | 近 24 小时 | 状态 |', '| --- | --- | --- | --- | --- | --- |']
+    for platform in config.get('platforms', []):
+        info = platform_state(state, platform)
+        recent = sum(1 for meta in items.values() if meta['platform'] == platform and meta['collected_at'] > day)
+        ceiling = '—' if info['ceiling'] is None else f'第 {info["ceiling"] + 1} 档'
+        status = f'暂停到 {stamp(info["paused_until"])}：{info["pause_reason"]}' if now() < info['paused_until'] else '正常'
+        lines.append(f'| {NAMES[platform]} | 第 {info["level"] + 1} 档（{LEVELS[info["level"]]} 条） | {ceiling} | {info["collected"]} | {recent} | {status} |')
+    lines += ['', '## 题目', '']
+    for topic in config.get('topics', []):
+        count = sum(1 for meta in items.values() if meta['topic'] == topic['name'])
+        lines.append(f'- [{topic["name"]}]({safe_name(topic["name"], 40)}/索引.md)：{count} 条')
+    lines += ['', '## 需要留意的事', '']
+    incidents = state['incidents'][-10:]
+    lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}（当时第 {i["level"]} 档）' for i in reversed(incidents)] or ['- 暂时没有']
+    lines += ['', '逐批明细在 `_运行/runs.jsonl`，题目在 `题目.json`', '']
+    REPORT.write_text('\n'.join(lines), encoding='utf-8')
+    for topic in config.get('topics', []):
+        folder = ROOT / safe_name(topic['name'], 40)
+        rows = sorted((meta for meta in items.values() if meta['topic'] == topic['name']), key=lambda m: m['collected_at'], reverse=True)
+        if not rows:
+            continue
+        body = [f'# {topic["name"]}', '', f'关键词：{"、".join(topic.get("keywords") or [])} · 共 {len(rows)} 条，新的在前', '']
+        for meta in rows:
+            relative = Path(meta['folder']).relative_to(folder)
+            marks = ''.join([' 🎙️' if meta.get('transcript') else '', ' 🖼️' if meta.get('ocr') else ''])
+            body.append(f'- {NAMES[meta["platform"]]} · [{meta["title"] or "无标题"}]({relative.as_posix().replace(" ", "%20")}/正文.md) · {meta["author"]}{marks} · [原文]({meta["url"]})')
+        (folder / '索引.md').write_text('\n'.join(body) + '\n\n🎙️ 有文字稿 · 🖼️ 有图中文字\n', encoding='utf-8')
+
+
+def install():
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    python = sys.executable
+    plist = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array><string>{python}</string><string>{Path(__file__).resolve()}</string><string>tick</string></array>
+<key>StartInterval</key><integer>900</integer>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>{RUN_DIR / 'launchd.log'}</string>
+<key>StandardErrorPath</key><string>{RUN_DIR / 'launchd.log'}</string>
+</dict></plist>
+'''
+    PLIST.write_text(plist, encoding='utf-8')
+    subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], capture_output=True)
+    subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(PLIST)], check=True)
+    print(f'已挂上定时任务，每 15 分钟检查一次：{PLIST}')
+
+
+def uninstall():
+    subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], capture_output=True)
+    PLIST.unlink(missing_ok=True)
+    print('已摘掉定时任务')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='定时检索')
+    parser.add_argument('command', choices=['tick', 'now', 'report', 'install', 'uninstall'])
+    parser.add_argument('--platform', choices=list(NAMES))
+    options = parser.parse_args()
+    if options.command == 'install':
+        return install()
+    if options.command == 'uninstall':
+        return uninstall()
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG.exists():
+        save_json(CONFIG, DEFAULT_CONFIG)
+    config = load_json(CONFIG, DEFAULT_CONFIG)
+    with (RUN_DIR / 'lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # 上一批还在跑
+        state = load_json(STATE, None) or fresh_state()
+        if options.command == 'report':
+            return write_reports(state, config)
+        if options.command == 'tick' and (now() < state['next_run_at'] or in_quiet(config, datetime.now())):
+            return
+        run_batch(state, config, options.platform)
+
+
+if __name__ == '__main__':
+    main()

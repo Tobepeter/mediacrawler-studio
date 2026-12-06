@@ -371,3 +371,18 @@ mediacrawler check --platform dy --no-network --qr-timeout 20
 `error` 包含 code、stage、retryable，可附 status_code、timed_out 或 worker cause。枚举以 `check --defaults` 为准，包括 NETWORK_OFFLINE、DNS_FAILED、CONNECTION_FAILED、TLS_FAILED、HTTP_ERROR、ACCESS_RESTRICTED、VERIFICATION_REQUIRED、LOGIN_ENTRY_NOT_FOUND、QR_NOT_FOUND、QR_IMAGE_FAILED、TIMEOUT、UNKNOWN。失败是观察结果，不直接宣判平台改版
 
 共用策略来自 `desktop/health-policy.json`，`check --defaults` 无网络输出这些配置与枚举。取码默认 30 秒，导航上限 15 秒；浏览器启动/进程预算另计。`--qr-timeout` 仅覆盖本次 CLI 检查，报告 policy 返回实际值，不能当作等待用户扫码的超时。`doctor` 仍只负责本机运行环境检查
+
+## 定时检索
+
+`scripts/topic_runner.py` 按题目定期去抖音、小红书、B 站搜内容，整理正文、视频文字稿和图中文字。只用标准库，调用打包版 CLI，平台请求照常走本地节流
+
+```bash
+python scripts/topic_runner.py install     # 挂上 launchd，每 15 分钟检查一次，到点才跑
+python scripts/topic_runner.py now         # 立刻跑一批，可加 --platform dy
+python scripts/topic_runner.py uninstall
+```
+
+- 物料在 `~/Downloads/MediaCrawler-检索/`（可用 `TOPIC_ROOT` 改）：`题目.json` 自己编辑题目和关键词，每个题目一个文件夹，按平台、作品归档 `正文.md`、`文字稿.md`、`图中文字.md`，`索引.md` 列出全部；根目录 `汇总.md` 看各平台档位和异常
+- 节奏：每个平台一个速度档（每批 5 到 25 条），干净跑两批升一档；被要求验证就停这个平台、退两档并记下天花板，之后最多升到天花板前一档，三天没事再试一次；登录失效暂停 6 小时并弹通知
+- 前 8 批每 30 到 60 分钟一批，之后每 1.5 到 4 小时一批，凌晨 2 到 7 点不开新批次；命令之间的停顿有长有短
+- 视频有平台字幕直接用，没有的每批每平台只转写 2 条；图多、正文短的图文帖识别图中文字
