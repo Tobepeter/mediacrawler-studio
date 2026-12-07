@@ -29,7 +29,9 @@ import asyncio
 import contextlib
 import functools
 import logging
+import os
 import shutil
+import sys
 from pathlib import Path
 
 from .types import MediaDownloadError
@@ -39,10 +41,28 @@ logger = logging.getLogger("MediaCrawler.media_downloader.ffmpeg")
 DEFAULT_MERGE_TIMEOUT = 300.0
 
 
+# 定时任务和从访达打开的应用拿不到终端的 PATH，Homebrew 装的 ffmpeg 要按常见位置找
+COMMON_PATHS = ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg")
+
+
+def bundled_candidates() -> list[Path]:
+    """内置 stt 自带的 ffmpeg：安装版在资源目录 stt/ 下，源码运行时在 vendor/stt/ 下"""
+    relative = Path("_internal") / "ffmpeg" / "ffmpeg"
+    if getattr(sys, "frozen", False):
+        return [Path(sys.executable).resolve().parent.parent / "stt" / relative]
+    return [Path(__file__).resolve().parents[1] / "vendor" / "stt" / relative]
+
+
 @functools.lru_cache(maxsize=1)
 def ffmpeg_path() -> str | None:
-    """返回本机 ffmpeg 可执行文件路径，不存在则返回 None（进程内缓存一次）"""
-    return shutil.which("ffmpeg")
+    """返回 ffmpeg 可执行文件路径：先看 PATH，再看常见安装位置和内置 stt 带的，都没有返回 None（进程内缓存一次）"""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in (*map(Path, COMMON_PATHS), *bundled_candidates()):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def is_available() -> bool:

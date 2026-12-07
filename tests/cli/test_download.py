@@ -132,3 +132,19 @@ async def test_hls_timeout_kills_ffmpeg(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError):
         await hls.download_hls('https://cdn.example/a.m3u8', tmp_path / 'v.mp4', AsyncMock(), timeout=0.05)
     assert process.killed
+
+
+def test_ffmpeg_found_outside_path(tmp_path, monkeypatch):
+    """定时任务里 PATH 只有系统目录，也要找到 Homebrew 或内置 stt 带的 ffmpeg"""
+    from media_downloader import ffmpeg
+    fake = tmp_path / 'ffmpeg'
+    fake.write_text('#!/bin/sh\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(ffmpeg.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(ffmpeg, 'COMMON_PATHS', (str(tmp_path / 'missing'),))
+    monkeypatch.setattr(ffmpeg, 'bundled_candidates', lambda: [fake])
+    ffmpeg.ffmpeg_path.cache_clear()
+    try:
+        assert ffmpeg.ffmpeg_path() == str(fake)
+    finally:
+        ffmpeg.ffmpeg_path.cache_clear()

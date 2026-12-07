@@ -103,7 +103,9 @@ def cli_command():
 def run_cli(args, timeout):
     """返回 (退出码, stdout, 错误 JSON)；CLI 的错误在 stderr 最后一行 JSON"""
     try:
-        result = subprocess.run(cli_command() + args, capture_output=True, text=True, timeout=timeout + 120)
+        # 定时任务的 PATH 只有系统目录，B 站视频合流要的 FFmpeg 在 Homebrew 里
+        env = {**os.environ, 'PATH': os.pathsep.join(['/opt/homebrew/bin', '/usr/local/bin', os.environ.get('PATH', '')])}
+        result = subprocess.run(cli_command() + args, capture_output=True, text=True, timeout=timeout + 120, env=env)
     except subprocess.TimeoutExpired:
         return 6, '', {'code': 'TASK_TIMEOUT'}
     error = {}
@@ -217,7 +219,9 @@ def enrich(state, platform, records, config):
     videos = [r for r in records if r.get('contentType') == 'video']
     with_subtitles = [r for r in videos if (r.get('subtitles') or {}).get('status') == 'available']
     without = [r for r in videos if r not in with_subtitles][: int(config.get('transcribe_without_subtitles', 2))]
-    galleries = [r for r in records if r.get('contentType') != 'video' and len(r.get('images') or []) >= 2]
+    # 和 ocr --auto 同一条规则：图多、正文短才识别，正文长的不白起一次进程
+    galleries = [r for r in records if r.get('contentType') != 'video' and len(r.get('images') or []) >= 2
+                 and len((r.get('text') or '').strip()) < 100]
     results, stop = {}, {}
     for kind, chosen, extra in (('transcribe', with_subtitles + without, []), ('ocr', galleries, ['--auto'])):
         if stop:
@@ -235,7 +239,11 @@ def enrich(state, platform, records, config):
         rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id')]
         for row in rows:
             results.setdefault(row['id'], {})[kind] = row
-        log(kind, platform=platform, asked=len(chosen), done=sum(1 for row in rows if not row.get('code')), code=error.get('code'))
+        failed = {}
+        for row in rows:
+            if row.get('code'):
+                failed[row['code']] = failed.get(row['code'], 0) + 1
+        log(kind, platform=platform, asked=len(chosen), done=sum(1 for row in rows if not row.get('code')), code=error.get('code'), failed=failed)
         if error.get('code') in RISK | {'AUTH_REQUIRED'}:
             stop = error
     for record_id, parts in results.items():
@@ -265,6 +273,7 @@ def apply_outcome(state, platform, outcome, error, count):
     info['last_run'] = now()
     if outcome == 'ok':
         info['failures'] = info['empty'] = 0
+        info['auth_lost'] = False
         info['streak'] += 1
         top = len(LEVELS) - 1 if info['ceiling'] is None else info['ceiling'] - 1
         if info['streak'] >= 2 and info['level'] < top:
@@ -278,15 +287,25 @@ def apply_outcome(state, platform, outcome, error, count):
         info['level'] = max(0, failed_at - 2)
         info['ceiling'] = failed_at if info['ceiling'] is None else min(info['ceiling'], failed_at)
         info['ceiling_at'] = now()
-        info['paused_until'] = now() + max(retry_after, 3600)
-        info['pause_reason'] = '平台要求验证'
+        recent = [i for i in state['incidents'] if i['platform'] == platform and i['code'] in RISK and now() - i['time'] < 86400]
         state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': failed_at + 1})
-        notify(f'{NAMES[platform]}要求验证，已暂停并降速到第 {info["level"] + 1} 档')
+        if recent:
+            # 一天内第二次：退档后照样会撞，今天不再跑这个平台，明早再来
+            tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=9, minute=0, second=0)
+            info['paused_until'] = max(tomorrow.timestamp() + random.uniform(0, 3600), now() + retry_after)
+            info['pause_reason'] = '一天内第二次要求验证，明早再跑'
+        else:
+            info['paused_until'] = now() + max(retry_after, 3600)
+            info['pause_reason'] = '平台要求验证'
+        notify(f'{NAMES[platform]}要求验证，降到第 {info["level"] + 1} 档，暂停到 {stamp(info["paused_until"])}')
     elif code == 'AUTH_REQUIRED':
         info['paused_until'] = now() + 6 * 3600
+        # 同一次掉线只提醒和记录一次，重新登上跑通后才会再提醒
+        if not info.get('auth_lost'):
+            info['auth_lost'] = True
+            state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': info['level'] + 1})
+            notify(f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码')
         info['pause_reason'] = '登录失效，要重新扫码'
-        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': info['level'] + 1})
-        notify(f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码')
     elif code in LOCAL_QUOTA:
         info['paused_until'] = now() + max(retry_after, 600)
         info['pause_reason'] = '本地额度用满'
