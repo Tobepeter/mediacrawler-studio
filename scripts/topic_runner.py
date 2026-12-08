@@ -40,7 +40,7 @@ PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
 
 NAMES = {'dy': '抖音', 'xhs': '小红书', 'bili': 'B 站'}
 # 每批每个平台取几条；第 1 档远低于 10 分钟额度
-LEVELS = [5, 8, 12, 16, 20, 25]
+LEVELS = [5, 8, 12, 16, 20, 25, 32, 40, 50]
 EARLY_BATCHES = 8
 RISK = {'SEARCH_VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'VERIFICATION_REQUIRED'}
 LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
@@ -48,6 +48,10 @@ DAY = 86400
 # 出事后 24 小时总量最多取出事前的几成；连续几天没再出事就放宽一档天花板、总量上限加两成五
 DAILY_CAP_RATIO = 0.8
 RELAX_DAYS = 3
+# 猜想：接着几小时前的旧搜索往后翻页不像真人（抖音三次出事都是这样）；
+# 在出过事的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
+STALE_CURSOR = 6 * 3600
+EXPERIMENT = {'dy'}
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -377,6 +381,17 @@ def run_platform(state, config, platform):
     if not picked:
         return
     topic, keyword, cursor = picked
+    key = f'{platform}|{topic["name"]}|{keyword}'
+    cursor_at = state.setdefault('cursor_at', {})
+    age = now() - cursor_at.get(key, 0) if cursor else None
+    arm = 'resume' if cursor else 'fresh'
+    if cursor and age > STALE_CURSOR and platform in EXPERIMENT:
+        flips = state.setdefault('experiments', {})
+        arm = 'resume' if flips.get(platform) == 'restart' else 'restart'
+        flips[platform] = arm
+        if arm == 'restart':
+            cursor = None
+    before = volume(info)
     args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '1500']
     args += ['--cursor', cursor] if cursor else ['--query', keyword]
     started = now()
@@ -388,11 +403,12 @@ def run_platform(state, config, platform):
         pass
     records = [r for r in payload.get('items', []) if isinstance(r, dict) and r.get('id')] if isinstance(payload, dict) else []
     page = payload.get('page') or {} if isinstance(payload, dict) else {}
-    key = f'{platform}|{topic["name"]}|{keyword}'
     if page.get('next_cursor'):
         state['cursors'][key] = page['next_cursor']
+        cursor_at[key] = now()
     elif page.get('has_more') is False:
         state['cursors'][key] = 'end'
+        cursor_at.pop(key, None)
     fresh = [r for r in records if r['id'] not in state['items']]
     for record in fresh:
         folder = item_folder(topic, record)
@@ -405,7 +421,8 @@ def run_platform(state, config, platform):
     if records:
         info['history'].append([now(), len(records)])
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
-        got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'))
+        got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
+        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before)
     enrich_error = {}
     if fresh:
         _, enrich_error = enrich(state, platform, fresh, config)
@@ -464,6 +481,43 @@ def run_batch(state, config, only=None):
     write_reports(state, config)
 
 
+def clue_rows():
+    """把历次搜索按几个猜想分组：每批条数、24 小时累计、出事后多久、几点、怎么翻页，看被要求验证集中在哪"""
+    try:
+        events = [json.loads(line) for line in LOG.read_text(encoding='utf-8').splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return {}
+    searches = [e for e in events if e.get('event') == 'search']
+    table, seen, last_risk, done = {}, {}, {}, []
+    for event in searches:
+        platform = event['platform']
+        moment = datetime.fromisoformat(event['time'])
+        t = moment.timestamp()
+        risky = event.get('code') in RISK
+        vol = event.get('vol24h')
+        if vol is None:  # 老记录没存，按之前的搜索推出来
+            vol = sum(e[2] for e in done if e[0] == platform and 0 < t - e[1] < DAY)
+        since = (t - last_risk[platform]) / 3600 if platform in last_risk else None
+        paging = event.get('arm') or ('resume' if seen.get((platform, event.get('keyword')), 0) else 'fresh')
+        asked = event.get('asked') or 0
+        groups = {
+            '每批条数': '≤8' if asked <= 8 else '12–16' if asked <= 16 else '≥20',
+            '24 小时累计': '<40' if vol < 40 else '40–79' if vol < 80 else '≥80',
+            '离上次出事': '没出过或超过一天' if since is None or since >= 24 else '一天内',
+            '时段': '凌晨 0–7' if moment.hour < 7 else '上午 7–12' if moment.hour < 12 else '下午 12–18' if moment.hour < 18 else '晚上 18–24',
+            '翻页方式': {'fresh': '新词第一页', 'resume': '接着旧搜索翻', 'restart': '旧词重新从第一页'}.get(paging, paging),
+        }
+        for name, bucket in groups.items():
+            cell = table.setdefault(platform, {}).setdefault(name, {}).setdefault(bucket, [0, 0])
+            cell[0] += 1
+            cell[1] += risky
+        seen[(platform, event.get('keyword'))] = seen.get((platform, event.get('keyword')), 0) + (event.get('got') or 0)
+        done.append((platform, t, event.get('got') or 0))
+        if risky:
+            last_risk[platform] = t
+    return table
+
+
 def write_reports(state, config):
     items = state['items']
     day = now() - 86400
@@ -483,6 +537,17 @@ def write_reports(state, config):
     lines += ['', '## 需要留意的事', '']
     incidents = state['incidents'][-10:]
     lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}（当时第 {i["level"]} 档）' for i in reversed(incidents)] or ['- 暂时没有']
+    lines += ['', '## 风控线索', '', '每次搜索按几个猜想分组，格子里是“搜索次数 / 其中被要求验证”；哪组出事比例明显高，哪个猜想就更可信', '']
+    clues = clue_rows()
+    for platform in config.get('platforms', []):
+        groups = clues.get(platform) or {}
+        if not any(cell[1] for buckets in groups.values() for cell in buckets.values()):
+            lines += ['', f'- {NAMES[platform]}：没被要求验证过，暂时没有可比的']
+            continue
+        lines += ['', f'### {NAMES[platform]}', '', '| 猜想 | 分组 |', '| --- | --- |']
+        for name, buckets in groups.items():
+            cells = ' · '.join(f'{bucket} {count}/{risky}' for bucket, (count, risky) in sorted(buckets.items()))
+            lines.append(f'| {name} | {cells} |')
     lines += ['', '逐批明细在 `_运行/runs.jsonl`，题目在 `题目.json`', '']
     REPORT.write_text('\n'.join(lines), encoding='utf-8')
     for topic in config.get('topics', []):

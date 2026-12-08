@@ -27,7 +27,7 @@ def verification(runner, state, platform='dy', got=20):
 
 
 def test_halve_follows_batch_size(runner):
-    assert [runner.LEVELS[runner.halve(i)] for i in range(len(runner.LEVELS))] == [5, 5, 5, 8, 8, 12]
+    assert [runner.LEVELS[runner.halve(i)] for i in range(len(runner.LEVELS))] == [5, 5, 5, 8, 8, 12, 16, 20, 25]
 
 
 def test_first_verification_sets_ceiling_and_daily_cap(runner):
@@ -73,3 +73,38 @@ def test_relax_raises_ceiling_and_cap(runner):
     info = {'ceiling': 2, 'ceiling_at': runner.now() - 4 * 86400, 'daily_cap': 40}
     runner.relax_ceiling(info)
     assert (info['ceiling'], info['daily_cap']) == (3, 50)
+
+
+def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
+    state = runner.fresh_state()
+    key = 'dy|题|词'
+    state['cursors'][key] = 'old-cursor'
+    state['cursor_at'] = {key: runner.now() - 7 * 3600}
+    calls = []
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args) or (0, '{}', {}))
+    config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['dy']}]}
+    runner.run_platform(state, config, 'dy')
+    runner.run_platform(state, config, 'dy')
+    assert '--query' in calls[0] and '--cursor' in calls[1]
+    # 新游标不到 6 小时就接着翻，不进对照
+    state['cursor_at'][key] = runner.now() - 3600
+    runner.run_platform(state, config, 'dy')
+    assert '--cursor' in calls[2]
+    # 没出过事的平台不做对照
+    state['cursors']['bili|题|词'] = 'old'
+    config['topics'][0]['platforms'] = ['bili']
+    runner.run_platform(state, config, 'bili')
+    assert '--cursor' in calls[3]
+
+
+def test_clue_rows_group_searches(runner):
+    runner.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {'time': '2026-12-07T13:38:00', 'event': 'search', 'platform': 'dy', 'keyword': 'a', 'asked': 20, 'got': 17, 'code': 'SEARCH_VERIFICATION_REQUIRED', 'arm': 'resume', 'vol24h': 90},
+        {'time': '2026-12-07T19:04:00', 'event': 'search', 'platform': 'dy', 'keyword': 'b', 'asked': 5, 'got': 5, 'code': None, 'arm': 'fresh', 'vol24h': 30},
+    ]
+    runner.LOG.write_text('\n'.join(map(__import__('json').dumps, rows)) + '\n', encoding='utf-8')
+    dy = runner.clue_rows()['dy']
+    assert dy['翻页方式'] == {'接着旧搜索翻': [1, 1], '新词第一页': [1, 0]}
+    assert dy['离上次出事'] == {'没出过或超过一天': [1, 1], '一天内': [1, 0]}
+    assert dy['24 小时累计'] == {'≥80': [1, 1], '<40': [1, 0]}
