@@ -3,7 +3,8 @@
 只用标准库，调用打包版 mediacrawler CLI；所有平台请求仍由 CLI 内的 pacing 节流
 - 题目在 <根目录>/题目.json，自己编辑；物料按 题目/平台/作品 归档，每个题目有索引，根目录有汇总
 - 节奏：每个平台一个速度档（每批取几条），干净跑两批升一档；被要求验证立刻停这个平台，
-  退两档并记下天花板，之后最多升到天花板前一档；批与批之间、命令与命令之间的间隔有长有短
+  每批条数减半，记下天花板（之后最多升到前一档）和出事前 24 小时的总量（之后 24 小时最多取它的八成）；
+  一天内再出事说明平台还在盯着，不再压低上限，直接停到第二天；批与批之间、命令与命令之间的间隔有长有短
 - 前 8 批每 30 到 60 分钟一批，方便观察；之后每 1.5 到 4 小时一批，深夜休息
 
 用法：
@@ -43,6 +44,10 @@ LEVELS = [5, 8, 12, 16, 20, 25]
 EARLY_BATCHES = 8
 RISK = {'SEARCH_VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'VERIFICATION_REQUIRED'}
 LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
+DAY = 86400
+# 出事后 24 小时总量最多取出事前的几成；连续几天没再出事就放宽一档天花板、总量上限加两成五
+DAILY_CAP_RATIO = 0.8
+RELAX_DAYS = 3
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -156,10 +161,23 @@ def fresh_state():
 
 
 def platform_state(state, platform):
-    return state['platforms'].setdefault(platform, {
-        'level': 0, 'ceiling': None, 'ceiling_at': None, 'streak': 0, 'failures': 0, 'empty': 0,
-        'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None,
-    })
+    info = state['platforms'].setdefault(platform, {})
+    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'history': [], 'streak': 0,
+                       'failures': 0, 'empty': 0, 'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None}.items():
+        info.setdefault(key, value)
+    return info
+
+
+def volume(info):
+    """近 24 小时这个平台搜到的条数；顺手丢掉更早的记录"""
+    info['history'] = [entry for entry in info['history'] if now() - entry[0] < DAY]
+    return sum(count for _, count in info['history'])
+
+
+def halve(level):
+    # 出事后每批条数减半（取不超过一半的最高档），比固定退两档更跟着出事时的量走
+    target = LEVELS[level] / 2
+    return max([index for index, size in enumerate(LEVELS) if size <= target], default=0)
 
 
 def topics_for(config, platform):
@@ -266,7 +284,7 @@ def enrich(state, platform, records, config):
 
 
 def apply_outcome(state, platform, outcome, error, count):
-    """档位：干净两批升一档；被要求验证退两档并记天花板；连续空结果退一档；其他失败按次数加长暂停"""
+    """档位：干净两批升一档；被要求验证减半并记天花板和 24 小时总量；连续空结果退一档；其他失败按次数加长暂停"""
     info = platform_state(state, platform)
     code = error.get('code') or ''
     retry_after = int(error.get('retry_after') or 0)
@@ -284,18 +302,23 @@ def apply_outcome(state, platform, outcome, error, count):
     info['streak'] = 0
     if code in RISK:
         failed_at = info['level']
-        info['level'] = max(0, failed_at - 2)
-        info['ceiling'] = failed_at if info['ceiling'] is None else min(info['ceiling'], failed_at)
+        recent = [i for i in state['incidents'] if i['platform'] == platform and i['code'] in RISK and now() - i['time'] < DAY]
+        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': failed_at + 1, 'volume': volume(info)})
         info['ceiling_at'] = now()
-        recent = [i for i in state['incidents'] if i['platform'] == platform and i['code'] in RISK and now() - i['time'] < 86400]
-        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': failed_at + 1})
         if recent:
-            # 一天内第二次：退档后照样会撞，今天不再跑这个平台，明早再来
+            # 一天内再出事：平台还在盯着这个号，这时撞上不代表量大，不拿它压低上限；今天不再跑，明早从最低档来
+            info['level'] = 0
             tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=9, minute=0, second=0)
             info['paused_until'] = max(tomorrow.timestamp() + random.uniform(0, 3600), now() + retry_after)
             info['pause_reason'] = '一天内第二次要求验证，明早再跑'
         else:
-            info['paused_until'] = now() + max(retry_after, 3600)
+            info['level'] = halve(failed_at)
+            info['ceiling'] = failed_at if info['ceiling'] is None else min(info['ceiling'], failed_at)
+            # 可能是这一批太大，也可能是一天累计太多，两个上限都记
+            cap = max(int(volume(info) * DAILY_CAP_RATIO), LEVELS[0] * 2)
+            info['daily_cap'] = cap if info['daily_cap'] is None else min(info['daily_cap'], cap)
+            # 刚出事那几个小时平台更敏感，歇久一点
+            info['paused_until'] = now() + max(retry_after, random.uniform(2, 3) * 3600)
             info['pause_reason'] = '平台要求验证'
         notify(f'{NAMES[platform]}要求验证，降到第 {info["level"] + 1} 档，暂停到 {stamp(info["paused_until"])}')
     elif code == 'AUTH_REQUIRED':
@@ -328,9 +351,11 @@ def apply_outcome(state, platform, outcome, error, count):
 
 
 def relax_ceiling(info):
-    # 天花板之后连续三天没再出事，允许再试一次天花板那一档
-    if info['ceiling'] is not None and info['ceiling_at'] and now() - info['ceiling_at'] > 3 * 86400:
+    # 连续三天没再出事，允许再试一次天花板那一档，24 小时总量也放宽一些
+    if info['ceiling'] is not None and info['ceiling_at'] and now() - info['ceiling_at'] > RELAX_DAYS * DAY:
         info['ceiling'] = min(info['ceiling'] + 1, len(LEVELS))
+        if info['daily_cap']:
+            info['daily_cap'] = int(info['daily_cap'] * 1.25)
         info['ceiling_at'] = now()
 
 
@@ -340,11 +365,18 @@ def run_platform(state, config, platform):
         log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
         return
     relax_ceiling(info)
+    limit = LEVELS[info['level']]
+    if info['daily_cap']:
+        left = info['daily_cap'] - volume(info)
+        if left < LEVELS[0]:
+            # 量用完不算失败，不动档位，等旧记录滑出 24 小时
+            log('skip', platform=platform, reason='近 24 小时的量已到上限', cap=info['daily_cap'])
+            return
+        limit = min(limit, left)
     picked = pick_query(state, config, platform)
     if not picked:
         return
     topic, keyword, cursor = picked
-    limit = LEVELS[info['level']]
     args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '1500']
     args += ['--cursor', cursor] if cursor else ['--query', keyword]
     started = now()
@@ -370,6 +402,8 @@ def run_platform(state, config, platform):
             'url': record.get('url') or '', 'folder': str(folder), 'collected_at': now(), 'type': record.get('contentType') or '',
         }
     info['collected'] += len(fresh)
+    if records:
+        info['history'].append([now(), len(records)])
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
         got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'))
     enrich_error = {}
@@ -434,13 +468,14 @@ def write_reports(state, config):
     items = state['items']
     day = now() - 86400
     lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 已跑 {state["batches"]} 批 · 下一批约 {stamp(state["next_run_at"])}', '',
-             '| 平台 | 档位（每批条数） | 天花板 | 累计 | 近 24 小时 | 状态 |', '| --- | --- | --- | --- | --- | --- |']
+             '| 平台 | 档位（每批条数） | 天花板 | 24 小时上限 | 累计 | 近 24 小时 | 状态 |', '| --- | --- | --- | --- | --- | --- | --- |']
     for platform in config.get('platforms', []):
         info = platform_state(state, platform)
         recent = sum(1 for meta in items.values() if meta['platform'] == platform and meta['collected_at'] > day)
         ceiling = '—' if info['ceiling'] is None else f'第 {info["ceiling"] + 1} 档'
         status = f'暂停到 {stamp(info["paused_until"])}：{info["pause_reason"]}' if now() < info['paused_until'] else '正常'
-        lines.append(f'| {NAMES[platform]} | 第 {info["level"] + 1} 档（{LEVELS[info["level"]]} 条） | {ceiling} | {info["collected"]} | {recent} | {status} |')
+        cap = '—' if not info['daily_cap'] else f'{info["daily_cap"]} 条'
+        lines.append(f'| {NAMES[platform]} | 第 {info["level"] + 1} 档（{LEVELS[info["level"]]} 条） | {ceiling} | {cap} | {info["collected"]} | {recent} | {status} |')
     lines += ['', '## 题目', '']
     for topic in config.get('topics', []):
         count = sum(1 for meta in items.values() if meta['topic'] == topic['name'])
