@@ -11,6 +11,7 @@ from desktop.paging import CreatorError
 def rule(tmp_path, monkeypatch):
     monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path))
     monkeypatch.setattr(pacing.asyncio, 'sleep', _no_sleep)
+    monkeypatch.setattr(pacing, 'human_gap', lambda gap: gap[0])
     groups = {'g': pacing.Group(gap=(0, 0), window=(1, 600)), 'plain': pacing.Group(gap=(10, 10)), pacing.OTHER: pacing.Group(gap=(0, 0))}
     monkeypatch.setitem(pacing.PLATFORMS, 't', pacing.Platform('测试', groups, cooldown=60))
     yield 't'

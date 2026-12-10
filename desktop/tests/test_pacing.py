@@ -24,6 +24,8 @@ GROUPS = {
 def waits(tmp_path, monkeypatch):
     monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path))
     monkeypatch.setitem(PLATFORMS, 't', Platform('测试', GROUPS, cooldown=100))
+    # 长尾停顿单独测，这里固定成下限，好算排队时长
+    monkeypatch.setattr(pacing, 'human_gap', lambda gap: gap[0])
     seen = []
 
     async def sleep(seconds):
@@ -479,3 +481,10 @@ async def test_upstream_retries_each_take_their_own_turn(waits):
     with pytest.raises(CreatorError):
         await client.request('GET', 'https://example.com/api/sns/web/v1/feed')
     assert Client.calls == 3
+
+
+def test_human_gap_is_long_tailed_but_never_below_low():
+    samples = [pacing.human_gap((12, 20)) for _ in range(5000)]
+    assert min(samples) >= 12
+    assert 0.03 < sum(value > 20 for value in samples) / len(samples) < 0.15
+    assert 15 < sum(samples) / len(samples) < 20

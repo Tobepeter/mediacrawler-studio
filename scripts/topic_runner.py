@@ -54,6 +54,10 @@ STALE_CURSOR = 6 * 3600
 # 一批太大超出本机 10 分钟额度时，先让它多排队等额度恢复（请求节奏不变，只是这一批慢些），
 # 排队时长每次翻倍，到顶还不够才退一档封顶
 WAIT_START, WAIT_MAX = 300, 1800
+# 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；
+# 被要求验证过的平台轮流“先点开一条以前看过的作品看看评论再搜”和“直接搜”，看先逛一下有没有用
+JITTER = (0.75, 1.15)
+SIT_OUT = 0.15
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -191,26 +195,21 @@ def topics_for(config, platform):
 
 
 def pick_query(state, config, platform):
-    """题目轮流来；题目里的关键词轮流翻页，翻到底的关键词跳过，全翻完就从头再来"""
+    """随手挑一个题目和关键词，不按固定顺序，尽量不和上次一样；翻到底的跳过，全翻完就从头再来"""
     topics = topics_for(config, platform)
     if not topics:
         return None
-    rotation = state['rotation']
-    index = rotation.get(platform, 0)
-    rotation[platform] = index + 1
-    topic = topics[index % len(topics)]
-    keywords = topic.get('keywords') or [topic['name']]
-    key = f'{platform}|{topic["name"]}'
-    start = rotation.get(key, 0)
-    rotation[key] = start + 1
-    for offset in range(len(keywords)):
-        keyword = keywords[(start + offset) % len(keywords)]
-        cursor = state['cursors'].get(f'{key}|{keyword}')
-        if cursor != 'end':
-            return topic, keyword, cursor
-    for keyword in keywords:
-        state['cursors'].pop(f'{key}|{keyword}', None)
-    return topic, keywords[start % len(keywords)], None
+    options = [(topic, keyword, f'{platform}|{topic["name"]}|{keyword}')
+               for topic in topics for keyword in (topic.get('keywords') or [topic['name']])]
+    open_options = [option for option in options if state['cursors'].get(option[2]) != 'end']
+    if not open_options:
+        for option in options:
+            state['cursors'].pop(option[2], None)
+        open_options = options
+    last = state['rotation'].get(platform)
+    topic, keyword, key = random.choice([option for option in open_options if option[2] != last] or open_options)
+    state['rotation'][platform] = key
+    return topic, keyword, state['cursors'].get(key)
 
 
 def item_folder(topic, record):
@@ -385,7 +384,7 @@ def run_platform(state, config, platform):
         return
     relax_ceiling(info)
     grow_cap(info)
-    limit = LEVELS[info['level']]
+    limit = max(3, round(LEVELS[info['level']] * random.uniform(*JITTER)))
     if info['daily_cap']:
         left = info['daily_cap'] - volume(info)
         if left < LEVELS[0]:
@@ -397,11 +396,28 @@ def run_platform(state, config, platform):
     if not picked:
         return
     topic, keyword, cursor = picked
+    risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
+    warmup = None
+    if risky:
+        flips = state.setdefault('experiments', {})
+        warmup = flips.get(f'warmup|{platform}') is not True
+        flips[f'warmup|{platform}'] = warmup
+        seen = [meta['url'] for meta in state['items'].values() if meta['platform'] == platform and meta.get('url')]
+        if warmup and seen:
+            started = now()
+            code, _, error = run_cli(['comments', '--platform', platform, '--source', random.choice(seen),
+                                      '--non-interactive', '--max-wait', '300', '--timeout', '600'], 600)
+            log('browse', platform=platform, seconds=round(now() - started), code=error.get('code'))
+            if error.get('code') in RISK | {'AUTH_REQUIRED'}:
+                apply_outcome(state, platform, 'error', error, 0)
+                return
+            pause(short=True)
+        else:
+            warmup = False if not warmup else None
     key = f'{platform}|{topic["name"]}|{keyword}'
     cursor_at = state.setdefault('cursor_at', {})
     age = now() - cursor_at.get(key, 0) if cursor else None
     arm = 'resume' if cursor else 'fresh'
-    risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
     if cursor and age > STALE_CURSOR and risky:
         flips = state.setdefault('experiments', {})
         arm = 'resume' if flips.get(platform) == 'restart' else 'restart'
@@ -441,7 +457,7 @@ def run_platform(state, config, platform):
         info['history'].append([now(), len(records)])
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
         got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
-        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before)
+        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before, warmup=warmup)
     enrich_error = {}
     if fresh:
         _, enrich_error = enrich(state, platform, fresh, config)
@@ -494,6 +510,9 @@ def run_batch(state, config, only=None):
     random.shuffle(platforms)
     log('batch-start', batch=state['batches'] + 1, platforms=platforms)
     for index, platform in enumerate(platforms):
+        if not only and len(platforms) > 1 and random.random() < SIT_OUT:
+            log('skip', platform=platform, reason='这批随机歇一下')
+            continue
         if index:
             pause()
         try:
@@ -515,13 +534,19 @@ def clue_rows():
         events = [json.loads(line) for line in LOG.read_text(encoding='utf-8').splitlines() if line.strip()]
     except (OSError, ValueError):
         return {}
-    searches = [e for e in events if e.get('event') == 'search']
+    searches = [e for e in events if e.get('event') == 'search' or (e.get('event') == 'browse' and e.get('code') in RISK)]
     table, seen, last_risk, done = {}, {}, {}, []
     for event in searches:
         platform = event['platform']
         moment = datetime.fromisoformat(event['time'])
         t = moment.timestamp()
         risky = event.get('code') in RISK
+        if event['event'] == 'browse':
+            cell = table.setdefault(platform, {}).setdefault('先看一条评论', {}).setdefault('看评论时就被拦', [0, 0])
+            cell[0] += 1
+            cell[1] += 1
+            last_risk[platform] = t
+            continue
         vol = event.get('vol24h')
         if vol is None:  # 老记录没存，按之前的搜索推出来
             vol = sum(e[2] for e in done if e[0] == platform and 0 < t - e[1] < DAY)
@@ -535,6 +560,8 @@ def clue_rows():
             '时段': '凌晨 0–7' if moment.hour < 7 else '上午 7–12' if moment.hour < 12 else '下午 12–18' if moment.hour < 18 else '晚上 18–24',
             '翻页方式': {'fresh': '新词第一页', 'resume': '接着旧搜索翻', 'restart': '旧词重新从第一页'}.get(paging, paging),
         }
+        if event.get('warmup') is not None:
+            groups['先看一条评论'] = '先看了' if event['warmup'] else '直接搜'
         for name, bucket in groups.items():
             cell = table.setdefault(platform, {}).setdefault(name, {}).setdefault(bucket, [0, 0])
             cell[0] += 1

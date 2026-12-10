@@ -305,11 +305,11 @@ def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', 
             if retry_after > max(MAX_WAIT_SECONDS, willing) or (full and retry_after > willing):
                 raise CreatorError('RATE_LIMITED', f'操作太频繁，请约 {math.ceil(retry_after)} 秒后再试', retry_after=math.ceil(retry_after))
             start = now + retry_after
-            free[group_name] = max(full_at, start) + random.uniform(*group.gap)
+            free[group_name] = max(full_at, start) + human_gap(group.gap)
             # 打开页面时已经取了第一页，紧接着的翻页要按翻页间隔来
             page_group = PLATFORMS[platform].groups.get(f'{group_name}_page')
             if opening and page_group:
-                free[f'{group_name}_page'] = max(bucket_full_at(free, f'{group_name}_page', now), start + random.uniform(*page_group.gap))
+                free[f'{group_name}_page'] = max(bucket_full_at(free, f'{group_name}_page', now), start + human_gap(page_group.gap))
             if group.window:
                 used[pool] = stamps + [start]
             write_state(path, {**state, 'free_at': free, 'used': used})
@@ -575,6 +575,15 @@ def pace_client(client, platform, report=None, limit=None, background=False):
         original = getattr(client, method, None)
         if original is not None:
             setattr(client, method, exempted(original))
+
+
+def human_gap(gap):
+    """人看东西的停顿不均匀：多数偏区间前段，少数走神拖到两到四倍；不会低于下限，平均比均匀随机略慢"""
+    low, high = gap
+    value = low + (high - low) * random.betavariate(1.6, 2.4)
+    if random.random() < 0.08:
+        value *= random.uniform(2, 4)
+    return value
 
 
 async def wait_turn(platform, report=None):

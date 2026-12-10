@@ -13,6 +13,7 @@ def runner(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'notify', lambda message: None)
+    monkeypatch.setattr(module, 'pause', lambda short=False: None)
     clock = {'t': 1_000_000.0}
     monkeypatch.setattr(module, 'now', lambda: clock['t'])
     module.clock_state = clock
@@ -149,3 +150,28 @@ def test_daily_cap_grows_when_saturated_and_clean(runner):
     fresh = {'daily_cap': 50, 'ceiling_at': runner.now() - 3600, 'history': [[runner.now() - 600, 50]]}
     runner.grow_cap(fresh)
     assert fresh['daily_cap'] == 50  # 刚出事不加
+
+
+def test_pick_query_avoids_last_keyword_and_skips_finished(runner):
+    state = runner.fresh_state()
+    config = {'topics': [{'name': '题', 'keywords': ['a', 'b', 'c'], 'platforms': ['dy']}]}
+    state['cursors']['dy|题|c'] = 'end'
+    picks = [runner.pick_query(state, config, 'dy')[1] for _ in range(20)]
+    assert set(picks) == {'a', 'b'} and all(x != y for x, y in zip(picks, picks[1:]))
+
+
+def test_warmup_alternates_for_risky_platform(runner, monkeypatch):
+    state = runner.fresh_state()
+    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
+    state['items']['dy:1'] = {'platform': 'dy', 'url': 'https://www.douyin.com/video/1', 'topic': '题'}
+    calls = []
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '{}', {}))
+    config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['dy']}]}
+    runner.run_platform(state, config, 'dy')
+    runner.run_platform(state, config, 'dy')
+    assert calls == ['comments', 'search', 'search']
+    # 看评论时就被拦：记一次出事，不再搜
+    calls.clear()
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
+    runner.run_platform(state, config, 'dy')
+    assert calls == ['comments'] and runner.platform_state(state, 'dy')['pause_reason']
