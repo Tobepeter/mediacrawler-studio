@@ -112,16 +112,26 @@ def test_clue_rows_group_searches(runner):
     assert dy['24 小时累计'] == {'≥80': [1, 1], '<40': [1, 0]}
 
 
-def test_full_batch_over_local_quota_steps_down_once(runner, monkeypatch):
+def test_full_batch_over_local_quota_waits_longer_then_caps(runner, monkeypatch):
     state = runner.fresh_state()
     info = runner.platform_state(state, 'bili')
     info.update(level=7, streak=1)
     payload = '{"items": [%s]}' % ','.join('{"id": "bili:%d", "platform": "bili", "title": "t"}' % n for n in range(40))
-    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: (5, payload, {'code': 'RATE_LIMITED', 'retry_after': 60}) if args[0] == 'search' else (0, '', {}))
+    waits = []
+    def fake(args, timeout):
+        if args[0] != 'search':
+            return 0, '', {}
+        waits.append(int(args[args.index('--max-wait') + 1]))
+        return 5, payload, {'code': 'RATE_LIMITED', 'retry_after': 60}
+    monkeypatch.setattr(runner, 'run_cli', fake)
     monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
     config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['bili']}]}
+    for _ in range(3):
+        runner.run_platform(state, config, 'bili')
+    # 排队时长翻倍，档位不动，也不暂停
+    assert waits == [300, 600, 1200] and info['level'] == 7 and info['paused_until'] == 0
     runner.run_platform(state, config, 'bili')
-    assert (info['level'], info['local_top'], info['paused_until']) == (6, 6, 0)
+    assert waits[-1] == 1800 and (info['level'], info['local_top']) == (6, 6)
     for _ in range(3):
         runner.apply_outcome(state, 'bili', 'ok', {}, 32)
     assert info['level'] == 6

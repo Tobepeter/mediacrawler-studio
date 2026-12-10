@@ -51,6 +51,9 @@ RELAX_DAYS = 3
 # 猜想：接着几小时前的旧搜索往后翻页不像真人（抖音三次出事都是这样）；
 # 在被要求验证过的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
 STALE_CURSOR = 6 * 3600
+# 一批太大超出本机 10 分钟额度时，先让它多排队等额度恢复（请求节奏不变，只是这一批慢些），
+# 排队时长每次翻倍，到顶还不够才退一档封顶
+WAIT_START, WAIT_MAX = 300, 1800
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -165,7 +168,7 @@ def fresh_state():
 
 def platform_state(state, platform):
     info = state['platforms'].setdefault(platform, {})
-    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'local_top': None, 'history': [], 'streak': 0,
+    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'local_top': None, 'max_wait': WAIT_START, 'history': [], 'streak': 0,
                        'failures': 0, 'empty': 0, 'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None}.items():
         info.setdefault(key, value)
     return info
@@ -394,10 +397,12 @@ def run_platform(state, config, platform):
         if arm == 'restart':
             cursor = None
     before = volume(info)
-    args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '1500']
+    wait = info['max_wait']
+    args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive',
+            '--max-wait', str(wait), '--timeout', str(wait + 1200)]
     args += ['--cursor', cursor] if cursor else ['--query', keyword]
     started = now()
-    code, stdout, error = run_cli(args, 1500)
+    code, stdout, error = run_cli(args, wait + 1200)
     payload = {}
     try:
         payload = json.loads(stdout) if stdout.strip() else {}
@@ -430,10 +435,14 @@ def run_platform(state, config, platform):
         _, enrich_error = enrich(state, platform, fresh, config)
     risk = error if error.get('code') else enrich_error
     if records and error.get('code') in LOCAL_QUOTA and not enrich_error:
-        # 拿全了，但这么大一批超出本机 10 分钟额度（B 站每条还要查详情和字幕），退一档并以后不再超过；不是平台的问题，不暂停
-        info['local_top'] = info['level'] = max(0, info['level'] - 1)
+        # 拿到了东西，只是这么大一批超出本机 10 分钟额度（B 站每条还要查详情和字幕）；不是平台的问题，不暂停
         info['streak'] = 0
-        log('level-down', platform=platform, level=info['level'] + 1, reason='本机 10 分钟额度不够这么大一批')
+        if wait < WAIT_MAX:
+            info['max_wait'] = min(wait * 2, WAIT_MAX)
+            log('wait-up', platform=platform, max_wait=info['max_wait'])
+        else:
+            info['local_top'] = info['level'] = max(0, info['level'] - 1)
+            log('level-down', platform=platform, level=info['level'] + 1, reason='排队到顶也等不够本机额度')
     elif risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
         apply_outcome(state, platform, 'error', risk, len(records))
     elif not records:
