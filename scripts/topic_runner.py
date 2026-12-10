@@ -49,9 +49,8 @@ DAY = 86400
 DAILY_CAP_RATIO = 0.8
 RELAX_DAYS = 3
 # 猜想：接着几小时前的旧搜索往后翻页不像真人（抖音三次出事都是这样）；
-# 在出过事的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
+# 在被要求验证过的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
 STALE_CURSOR = 6 * 3600
-EXPERIMENT = {'dy'}
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -166,7 +165,7 @@ def fresh_state():
 
 def platform_state(state, platform):
     info = state['platforms'].setdefault(platform, {})
-    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'history': [], 'streak': 0,
+    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'local_top': None, 'history': [], 'streak': 0,
                        'failures': 0, 'empty': 0, 'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None}.items():
         info.setdefault(key, value)
     return info
@@ -298,6 +297,8 @@ def apply_outcome(state, platform, outcome, error, count):
         info['auth_lost'] = False
         info['streak'] += 1
         top = len(LEVELS) - 1 if info['ceiling'] is None else info['ceiling'] - 1
+        if info['local_top'] is not None:
+            top = min(top, info['local_top'])
         if info['streak'] >= 2 and info['level'] < top:
             info['level'] += 1
             info['streak'] = 0
@@ -385,7 +386,8 @@ def run_platform(state, config, platform):
     cursor_at = state.setdefault('cursor_at', {})
     age = now() - cursor_at.get(key, 0) if cursor else None
     arm = 'resume' if cursor else 'fresh'
-    if cursor and age > STALE_CURSOR and platform in EXPERIMENT:
+    risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
+    if cursor and age > STALE_CURSOR and risky:
         flips = state.setdefault('experiments', {})
         arm = 'resume' if flips.get(platform) == 'restart' else 'restart'
         flips[platform] = arm
@@ -427,7 +429,12 @@ def run_platform(state, config, platform):
     if fresh:
         _, enrich_error = enrich(state, platform, fresh, config)
     risk = error if error.get('code') else enrich_error
-    if risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
+    if records and error.get('code') in LOCAL_QUOTA and not enrich_error:
+        # 拿全了，但这么大一批超出本机 10 分钟额度（B 站每条还要查详情和字幕），退一档并以后不再超过；不是平台的问题，不暂停
+        info['local_top'] = info['level'] = max(0, info['level'] - 1)
+        info['streak'] = 0
+        log('level-down', platform=platform, level=info['level'] + 1, reason='本机 10 分钟额度不够这么大一批')
+    elif risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
         apply_outcome(state, platform, 'error', risk, len(records))
     elif not records:
         apply_outcome(state, platform, 'empty', {}, 0)

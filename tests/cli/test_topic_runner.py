@@ -77,6 +77,7 @@ def test_relax_raises_ceiling_and_cap(runner):
 
 def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
     state = runner.fresh_state()
+    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
     key = 'dy|题|词'
     state['cursors'][key] = 'old-cursor'
     state['cursor_at'] = {key: runner.now() - 7 * 3600}
@@ -90,7 +91,8 @@ def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
     state['cursor_at'][key] = runner.now() - 3600
     runner.run_platform(state, config, 'dy')
     assert '--cursor' in calls[2]
-    # 没出过事的平台不做对照
+    # 没被要求验证过的平台不做对照
+    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
     state['cursors']['bili|题|词'] = 'old'
     config['topics'][0]['platforms'] = ['bili']
     runner.run_platform(state, config, 'bili')
@@ -108,3 +110,18 @@ def test_clue_rows_group_searches(runner):
     assert dy['翻页方式'] == {'接着旧搜索翻': [1, 1], '新词第一页': [1, 0]}
     assert dy['离上次出事'] == {'没出过或超过一天': [1, 1], '一天内': [1, 0]}
     assert dy['24 小时累计'] == {'≥80': [1, 1], '<40': [1, 0]}
+
+
+def test_full_batch_over_local_quota_steps_down_once(runner, monkeypatch):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'bili')
+    info.update(level=7, streak=1)
+    payload = '{"items": [%s]}' % ','.join('{"id": "bili:%d", "platform": "bili", "title": "t"}' % n for n in range(40))
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: (5, payload, {'code': 'RATE_LIMITED', 'retry_after': 60}) if args[0] == 'search' else (0, '', {}))
+    monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
+    config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['bili']}]}
+    runner.run_platform(state, config, 'bili')
+    assert (info['level'], info['local_top'], info['paused_until']) == (6, 6, 0)
+    for _ in range(3):
+        runner.apply_outcome(state, 'bili', 'ok', {}, 32)
+    assert info['level'] == 6
