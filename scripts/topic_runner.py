@@ -367,12 +367,24 @@ def relax_ceiling(info):
         info['ceiling_at'] = now()
 
 
+def grow_cap(info):
+    # 24 小时上限是从出事推出来的猜测，不一定是平台的线：出事后满一天没再出事、量又顶到了上限，就加两成试探，每天最多一次
+    cap = info['daily_cap']
+    if not cap or not info['ceiling_at'] or now() - info['ceiling_at'] < DAY or now() - info.get('cap_raised_at', 0) < DAY:
+        return
+    if volume(info) >= cap - LEVELS[0]:
+        info['daily_cap'] = int(cap * 1.2)
+        info['cap_raised_at'] = now()
+        log('cap-up', daily_cap=info['daily_cap'])
+
+
 def run_platform(state, config, platform):
     info = platform_state(state, platform)
     if now() < info['paused_until']:
         log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
         return
     relax_ceiling(info)
+    grow_cap(info)
     limit = LEVELS[info['level']]
     if info['daily_cap']:
         left = info['daily_cap'] - volume(info)

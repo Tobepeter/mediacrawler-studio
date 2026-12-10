@@ -135,3 +135,17 @@ def test_full_batch_over_local_quota_waits_longer_then_caps(runner, monkeypatch)
     for _ in range(3):
         runner.apply_outcome(state, 'bili', 'ok', {}, 32)
     assert info['level'] == 6
+
+
+def test_daily_cap_grows_when_saturated_and_clean(runner):
+    info = {'daily_cap': 50, 'ceiling_at': runner.now() - 2 * 86400, 'history': [[runner.now() - 600, 48]]}
+    runner.grow_cap(info)
+    assert info['daily_cap'] == 60
+    runner.grow_cap(info)
+    assert info['daily_cap'] == 60  # 一天最多一次
+    quiet = {'daily_cap': 50, 'ceiling_at': runner.now() - 2 * 86400, 'history': [[runner.now() - 600, 20]]}
+    runner.grow_cap(quiet)
+    assert quiet['daily_cap'] == 50  # 没顶到上限不用加
+    fresh = {'daily_cap': 50, 'ceiling_at': runner.now() - 3600, 'history': [[runner.now() - 600, 50]]}
+    runner.grow_cap(fresh)
+    assert fresh['daily_cap'] == 50  # 刚出事不加
