@@ -54,10 +54,11 @@ STALE_CURSOR = 6 * 3600
 # 一批太大超出本机 10 分钟额度时，先让它多排队等额度恢复（请求节奏不变，只是这一批慢些），
 # 排队时长每次翻倍，到顶还不够才退一档封顶
 WAIT_START, WAIT_MAX = 300, 1800
-# 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；
-# 被要求验证过的平台轮流“先点开一条以前看过的作品看看评论再搜”和“直接搜”，看先逛一下有没有用
+# 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；搜完像人一样随手点开几条，偶尔翻一页评论
 JITTER = (0.75, 1.15)
 SIT_OUT = 0.15
+OPEN_COUNTS = ([0, 1, 2, 3], [2, 4, 3, 1])  # 点开几条和对应权重
+READ_COMMENTS = 0.3
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -377,6 +378,27 @@ def grow_cap(info):
         log('cap-up', daily_cap=info['daily_cap'])
 
 
+def browse(platform, records):
+    """搜完像人一样随手点开几条看看，偶尔翻一页评论；点几条、点哪条、看多久都随机。平台要求验证或掉登录时返回错误"""
+    picks = random.sample(records, min(random.choices(*OPEN_COUNTS)[0], len(records)))
+    for record in picks:
+        if not record.get('url'):
+            continue
+        pause(short=True)
+        steps = [['collect', '--platform', platform, '--url', record['url'], '--format', 'json']]
+        if random.random() < READ_COMMENTS:
+            steps.append(['comments', '--platform', platform, '--source', record['url']])
+        for index, step in enumerate(steps):
+            if index:
+                pause(short=True)
+            started = now()
+            _, _, error = run_cli(step + ['--non-interactive', '--max-wait', '300', '--timeout', '600'], 600)
+            log('browse', platform=platform, action=step[0], seconds=round(now() - started), code=error.get('code'))
+            if error.get('code') in RISK | {'AUTH_REQUIRED'}:
+                return error
+    return {}
+
+
 def run_platform(state, config, platform):
     info = platform_state(state, platform)
     if now() < info['paused_until']:
@@ -397,31 +419,13 @@ def run_platform(state, config, platform):
         return
     topic, keyword, cursor = picked
     risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
-    warmup = None
-    if risky:
-        flips = state.setdefault('experiments', {})
-        warmup = flips.get(f'warmup|{platform}') is not True
-        flips[f'warmup|{platform}'] = warmup
-        seen = [meta['url'] for meta in state['items'].values() if meta['platform'] == platform and meta.get('url')]
-        if warmup and seen:
-            started = now()
-            code, _, error = run_cli(['comments', '--platform', platform, '--source', random.choice(seen),
-                                      '--non-interactive', '--max-wait', '300', '--timeout', '600'], 600)
-            log('browse', platform=platform, seconds=round(now() - started), code=error.get('code'))
-            if error.get('code') in RISK | {'AUTH_REQUIRED'}:
-                apply_outcome(state, platform, 'error', error, 0)
-                return
-            pause(short=True)
-        else:
-            warmup = False if not warmup else None
     key = f'{platform}|{topic["name"]}|{keyword}'
     cursor_at = state.setdefault('cursor_at', {})
     age = now() - cursor_at.get(key, 0) if cursor else None
     arm = 'resume' if cursor else 'fresh'
     if cursor and age > STALE_CURSOR and risky:
-        flips = state.setdefault('experiments', {})
-        arm = 'resume' if flips.get(platform) == 'restart' else 'restart'
-        flips[platform] = arm
+        # 掷硬币分组，不固定轮流
+        arm = 'restart' if random.random() < 0.5 else 'resume'
         if arm == 'restart':
             cursor = None
     before = volume(info)
@@ -457,9 +461,9 @@ def run_platform(state, config, platform):
         info['history'].append([now(), len(records)])
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
         got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
-        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before, warmup=warmup)
-    enrich_error = {}
-    if fresh:
+        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before)
+    enrich_error = browse(platform, records) if records and error.get('code') not in RISK else {}
+    if fresh and not enrich_error:
         _, enrich_error = enrich(state, platform, fresh, config)
     risk = error if error.get('code') else enrich_error
     if records and error.get('code') in LOCAL_QUOTA and not enrich_error:
@@ -542,7 +546,7 @@ def clue_rows():
         t = moment.timestamp()
         risky = event.get('code') in RISK
         if event['event'] == 'browse':
-            cell = table.setdefault(platform, {}).setdefault('先看一条评论', {}).setdefault('看评论时就被拦', [0, 0])
+            cell = table.setdefault(platform, {}).setdefault('点开作品', {}).setdefault('点开或看评论时被拦', [0, 0])
             cell[0] += 1
             cell[1] += 1
             last_risk[platform] = t
@@ -560,8 +564,6 @@ def clue_rows():
             '时段': '凌晨 0–7' if moment.hour < 7 else '上午 7–12' if moment.hour < 12 else '下午 12–18' if moment.hour < 18 else '晚上 18–24',
             '翻页方式': {'fresh': '新词第一页', 'resume': '接着旧搜索翻', 'restart': '旧词重新从第一页'}.get(paging, paging),
         }
-        if event.get('warmup') is not None:
-            groups['先看一条评论'] = '先看了' if event['warmup'] else '直接搜'
         for name, bucket in groups.items():
             cell = table.setdefault(platform, {}).setdefault(name, {}).setdefault(bucket, [0, 0])
             cell[0] += 1

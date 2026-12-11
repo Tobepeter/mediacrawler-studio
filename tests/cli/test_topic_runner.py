@@ -76,7 +76,7 @@ def test_relax_raises_ceiling_and_cap(runner):
     assert (info['ceiling'], info['daily_cap']) == (3, 50)
 
 
-def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
+def test_stale_cursor_coin_flips_restart_or_resume(runner, monkeypatch):
     state = runner.fresh_state()
     state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
     key = 'dy|题|词'
@@ -85,6 +85,8 @@ def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
     calls = []
     monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args) or (0, '{}', {}))
     config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['dy']}]}
+    flips = iter([0.2, 0.8])
+    monkeypatch.setattr(runner.random, 'random', lambda: next(flips))
     runner.run_platform(state, config, 'dy')
     runner.run_platform(state, config, 'dy')
     assert '--query' in calls[0] and '--cursor' in calls[1]
@@ -93,7 +95,6 @@ def test_stale_cursor_alternates_restart_and_resume(runner, monkeypatch):
     runner.run_platform(state, config, 'dy')
     assert '--cursor' in calls[2]
     # 没被要求验证过的平台不做对照
-    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
     state['cursors']['bili|题|词'] = 'old'
     config['topics'][0]['platforms'] = ['bili']
     runner.run_platform(state, config, 'bili')
@@ -160,18 +161,20 @@ def test_pick_query_avoids_last_keyword_and_skips_finished(runner):
     assert set(picks) == {'a', 'b'} and all(x != y for x, y in zip(picks, picks[1:]))
 
 
-def test_warmup_alternates_for_risky_platform(runner, monkeypatch):
+def test_browse_opens_some_results_after_search(runner, monkeypatch):
     state = runner.fresh_state()
-    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
-    state['items']['dy:1'] = {'platform': 'dy', 'url': 'https://www.douyin.com/video/1', 'topic': '题'}
+    monkeypatch.setattr(runner, 'OPEN_COUNTS', ([2], [1]))
+    monkeypatch.setattr(runner, 'READ_COMMENTS', 1)
+    monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
+    payload = '{"items": [%s]}' % ','.join('{"id": "dy:%d", "platform": "dy", "title": "t", "url": "https://www.douyin.com/video/%d"}' % (n, n) for n in range(5))
     calls = []
-    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '{}', {}))
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, payload if args[0] == 'search' else '', {}))
     config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['dy']}]}
     runner.run_platform(state, config, 'dy')
-    runner.run_platform(state, config, 'dy')
-    assert calls == ['comments', 'search', 'search']
-    # 看评论时就被拦：记一次出事，不再搜
+    assert calls == ['search', 'collect', 'comments', 'collect', 'comments']
+    # 点开时被要求验证：记一次出事，不再往下点，也不做转写识别
     calls.clear()
-    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or
+                        ((0, payload.replace('dy:', 'dy:x'), {}) if args[0] == 'search' else (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'})))
     runner.run_platform(state, config, 'dy')
-    assert calls == ['comments'] and runner.platform_state(state, 'dy')['pause_reason']
+    assert calls == ['search', 'collect'] and runner.platform_state(state, 'dy')['pause_reason'] == '平台要求验证'
