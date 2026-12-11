@@ -78,6 +78,24 @@ def test_first_verification_halves_budget_second_pauses_a_day(runner):
     assert info['budget'] == runner.BUDGET_MIN
 
 
+def test_verification_after_a_clean_session_counts_as_new(runner):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    runner.incident(state, 'dy', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    # 停完恢复后干净跑过一轮，22 小时后又出事：按新的一次算，减半、只停几小时
+    runner.clock_state['t'] += 5 * 3600
+    info['sessions'].append({'t': runner.now(), 'clean': True, 'used': 10})
+    runner.clock_state['t'] += 17 * 3600
+    runner.incident(state, 'dy', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    assert info['budget'] == runner.BUDGET_MIN  # 24 → 12 → 8（最低 8）
+    assert info['paused_until'] - runner.now() < 5 * 3600 and info['pause_reason'] == '平台要求验证'
+    # 恢复后一轮都没跑通又出事：停一天
+    info['sessions'].append({'t': runner.now() + 3600, 'clean': False, 'used': 3})
+    runner.clock_state['t'] += 5 * 3600
+    runner.incident(state, 'dy', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    assert info['paused_until'] - runner.now() >= runner.DAY and info['budget'] == runner.BUDGET_MIN
+
+
 def test_old_state_migrates_keeping_pause_and_limits_calibration(runner):
     folder = runner.ROOT / 'old'
     folder.mkdir()

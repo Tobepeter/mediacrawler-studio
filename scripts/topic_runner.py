@@ -6,7 +6,7 @@
   每页只看卡片，按和题目的相关程度挑几条点开、看一会儿，偶尔翻一页评论，最后把相关的转文字、识别图中文字
 - 一轮能用多少次访问动作（U，经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1）由“每轮预算”决定：
   连续两个正常活跃的日子都有收获、有一轮把预算用完还有词没搜完，就加 8；被要求验证就减半并停几个小时，
-  24 小时内再被要求就停一天；另有单轮和 24 小时的硬上限，不会无限放大
+  恢复后还没干净跑过一轮、24 小时内又被要求就停一天；另有单轮和 24 小时的硬上限，不会无限放大
 - 翻页位置只在同一轮里有效，下一轮从第一页重搜，按新增收益决定翻不翻下一页
 
 用法：
@@ -655,17 +655,20 @@ def worst(errors):
 
 
 def incident(state, platform, error):
-    """平台要求验证：一天内第一次，预算减半、停 3 到 4 小时；一天内再出事，不再减半，停一天。只改状态，返回通知文字"""
+    """平台要求验证：一般是预算减半、停 3 到 4 小时；上次出事后还没干净跑过一轮、24 小时内又出事，说明平台还盯着，
+    不再减半，停一天。恢复后干净跑过再出事，按新的一次算。只改状态，返回通知文字"""
     info = platform_state(state, platform)
     retry_after = int(error.get('retry_after') or 0)
-    recent = info['last_incident_at'] and now() - info['last_incident_at'] < DAY
+    last = info['last_incident_at']
+    recovered = last and any(entry['t'] > last and entry.get('clean') for entry in info['sessions'])
+    recent = last and now() - last < DAY and not recovered
     before = info['budget']
     if recent:
-        hold(info, max(retry_after, DAY + random.uniform(0, 3600)), '一天内第二次要求验证，停一天')
+        hold(info, max(retry_after, DAY + random.uniform(0, 3600)), '恢复后没跑通又被要求验证，停一天')
     else:
         info['budget'] = max(BUDGET_MIN, before // 2)
         hold(info, max(retry_after, 3 * 3600 + random.uniform(0, 3600)), '平台要求验证')
-    info['pause_reason'] = '一天内第二次要求验证，停一天' if recent else '平台要求验证'
+    info['pause_reason'] = '恢复后没跑通又被要求验证，停一天' if recent else '平台要求验证'
     info['last_incident_at'] = now()
     state['incidents'].append({'time': now(), 'platform': platform, 'code': error.get('code'), 'budget': before})
     log('incident', platform=platform, code=error.get('code'), budget_before=before, budget_after=info['budget'], until=stamp(info['paused_until']))
