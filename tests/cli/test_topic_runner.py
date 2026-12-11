@@ -106,7 +106,11 @@ def test_calibration_caps_session_budget(runner, monkeypatch):
     info.update(calibration_until=runner.now() + 3600, calibration_left=10)
     calls = fake_cli(runner, monkeypatch, lambda args: (page([card(i) for i in range(5)], 'c'), None), used=3)
     runner.run_platform(state, CONFIG, 'dy')
-    assert allowance(calls[0]) == 10 - 2 and info['calibration_left'] == 1
+    # 留 2 给整理；校准额度按实际用量扣（第二次搜索 + 整理时重新点开补全的那次）
+    expected = 10
+    for _ in calls:  # 每次先按给的额度预扣，回来按实际用量 3 结算
+        expected = max(0, expected - 3)
+    assert allowance(calls[0]) == 10 - 2 and info['calibration_left'] == expected < runner.BUDGET_MIN
     calls.clear()
     runner.run_platform(state, CONFIG, 'dy')
     assert calls == []
@@ -304,9 +308,9 @@ def test_budget_exhausted_ends_session_cleanly_and_leaves_room_to_process(runner
     config = {**CONFIG, 'topics': [{'name': '露营', 'keywords': ['冬季露营 a', '冬季露营 b', '冬季露营 c'], 'platforms': ['dy']}]}
     runner.run_platform(state, config, 'dy')
     last = runner.platform_state(state, 'dy')['sessions'][-1]
-    # 8U 留 2 给整理：搜索阶段两次各 3，第二次只给剩下的 3
-    assert [allowance(args) for args in calls] == [6, 3]
-    assert last['exhausted'] and last['pending'] and last['clean'] and last['used'] == 6
+    # 8U 留 2 给整理：搜索阶段两次各 3，第二次只给剩下的 3；整理时用留下的 2 重新点开一条没字幕的视频
+    assert [allowance(args) for args in calls] == [6, 3, 2] and calls[2][0] == 'collect'
+    assert last['exhausted'] and last['pending'] and last['clean'] and last['used'] == 9
 
 
 def test_budget_grows_only_after_two_qualified_days(runner):
@@ -475,3 +479,89 @@ def test_report_counts_only_current_policy_actions(runner):
     assert sum(sum(row.values()) for row in table['dy'].values()) == 2
     runner.write_reports(state, CONFIG)
     assert '每轮预算' in runner.REPORT.read_text(encoding='utf-8')
+
+
+def test_unwritable_log_does_not_lose_the_pause(runner, monkeypatch):
+    state = runner.fresh_state()
+    runner.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    runner.LOG.mkdir()  # 日志路径变成目录，写不进去
+    fake_cli(runner, monkeypatch, lambda args: (page([card(1)]), {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
+    runner.run_platform(state, CONFIG, 'dy')
+    saved = json.loads(runner.STATE.read_text(encoding='utf-8'))
+    assert saved['incidents'][-1]['code'] == 'SEARCH_VERIFICATION_REQUIRED'
+    assert saved['platforms']['dy']['paused_until'] - runner.now() >= 3 * 3600
+
+
+@pytest.mark.parametrize('code', ['SEARCH_VERIFICATION_REQUIRED', 'AUTH_REQUIRED', 'RATE_LIMITED', 'EXIT_1'])
+def test_failure_while_processing_after_budget_ran_out_is_not_clean(runner, monkeypatch, code):
+    state = runner.fresh_state()
+    runner.platform_state(state, 'dy')['budget'] = 8
+    runner.archive(state, CONFIG['topics'][0], 'k', {**card(99), 'subtitles': {'status': 'available'}}, 9)
+
+    def respond(args):
+        if args[0] == 'transcribe':
+            return '', {'code': code}
+        return page([card(len(args))], 'c'), None
+    fake_cli(runner, monkeypatch, respond, used=3)
+    monkeypatch.setattr(runner, 'refresh', lambda session: None)
+    runner.run_platform(state, CONFIG, 'dy')
+    last = runner.platform_state(state, 'dy')['sessions'][-1]
+    assert last['exhausted'] and last['clean'] is False and last['reason'] != '预算用完'
+
+
+def test_feed_open_stopped_midway_still_counts_against_feed_share(runner, monkeypatch):
+    monkeypatch.setattr(runner, 'OPEN_PER_PAGE', ([1], [1]))
+    monkeypatch.setattr(runner, 'FEED_PAGES', [2])
+
+    def respond(args):
+        if args[0] == 'feed':
+            return page([card(len(args))], 'n'), None
+        return '', {'code': 'BUDGET_EXHAUSTED'}
+    calls = fake_cli(runner, monkeypatch, respond, used=1)
+    session = runner.Session(runner.fresh_state(), CONFIG, 'dy', 24)
+    runner.scroll_feed(session, CONFIG['topics'])
+    runner.scroll_feed(session, CONFIG['topics'])
+    # 这一轮只刷了推荐，所有花销（含点开时被叫停的）都要从推荐那四分之一里扣
+    assert session.feed_left == 6 - session.used and session.used <= 6
+
+
+def test_interrupted_call_keeps_calibration_reserved(runner, monkeypatch):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    info.update(calibration_until=runner.now() + 3600, calibration_left=48)
+    session = runner.Session(state, CONFIG, 'dy', 24, calibrating=True)
+
+    def killed(args, timeout):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(runner, 'run_cli', killed)
+    with pytest.raises(KeyboardInterrupt):
+        session.call(['search', '--platform', 'dy', '--query', 'q'], 60)
+    assert json.loads(runner.STATE.read_text(encoding='utf-8'))['platforms']['dy']['calibration_left'] == 48 - 20
+    # 正常结算按实际用量退回，不重复扣
+    fake_cli(runner, monkeypatch, lambda args: (page([]), None), used=2)
+    session.call(['search', '--platform', 'dy', '--query', 'q'], 60)
+    assert info['calibration_left'] == 48 - 20 - 2
+
+
+def test_detail_cut_short_is_not_treated_as_complete(runner, monkeypatch):
+    state = runner.fresh_state()
+    monkeypatch.setattr(runner, 'OPEN_PER_PAGE', ([1], [1]))
+    fake_cli(runner, monkeypatch, lambda args: (page([card(1)]), None) if args[0] == 'search' else (json.dumps(card(1)), {'code': 'BUDGET_EXHAUSTED'}))
+    session = runner.Session(state, CONFIG, 'dy', 24)
+    with pytest.raises(runner.Stop):
+        runner.search_keyword(session, CONFIG['topics'][0], '冬季露营 保暖')
+    assert state['items']['dy:1']['detail'] is False
+
+
+def test_transcribe_media_unavailable_sends_item_back_to_refresh(runner, monkeypatch):
+    state = runner.fresh_state()
+    meta, _ = runner.archive(state, CONFIG['topics'][0], 'k', card(1), 11)
+    meta['detail'] = True
+    calls = fake_cli(runner, monkeypatch, lambda args: (json.dumps({'id': 'dy:1', 'code': 'unavailable'}), None), used=0)
+    runner.process(runner.Session(state, CONFIG, 'dy', 24))
+    assert [args[0] for args in calls] == ['transcribe'] and meta['detail'] is False and meta['tries'] == 1
+    runner.clock_state['t'] += 3600
+    calls = fake_cli(runner, monkeypatch, lambda args: (json.dumps({**card(1), 'subtitles': {'status': 'available'}}), None)
+                     if args[0] == 'collect' else (json.dumps({'id': 'dy:1', 'transcript': {'text': '好'}}), None), used=1)
+    runner.process(runner.Session(state, CONFIG, 'dy', 24))
+    assert [args[0] for args in calls] == ['collect', 'transcribe'] and meta['transcript'] and meta['tries'] == 0

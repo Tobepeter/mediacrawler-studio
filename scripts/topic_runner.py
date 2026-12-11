@@ -74,7 +74,7 @@ GENERIC = {'推荐', '攻略', '新手', '清单', '教程', '分享', '合集',
 WAIT_START, WAIT_MAX = 300, 600
 EARLY_SESSIONS = 8
 # 整理：每轮每类最多几条；给整理留的预算；失败后多久再试，一共试三次
-PROCESS_PER_SESSION, PROCESS_RESERVE = 6, 4
+PROCESS_PER_SESSION, PROCESS_RESERVE, REFRESH_PER_SESSION = 6, 4, 2
 RETRY_DELAYS, MAX_TRIES = [1800, 7200], 3
 
 DEFAULT_CONFIG = {
@@ -131,9 +131,13 @@ def save_json(path, value):
 
 
 def log(event, **detail):
-    RUN_DIR.mkdir(parents=True, exist_ok=True)
-    with LOG.open('a', encoding='utf-8') as stream:
-        stream.write(json.dumps({'time': datetime.now().isoformat(timespec='seconds'), 'event': event, 'policy': POLICY, **detail}, ensure_ascii=False) + '\n')
+    """记一行日志；日志写不进去不影响暂停和记账（关键状态在 state.json 里）"""
+    try:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'time': datetime.now().isoformat(timespec='seconds'), 'event': event, 'policy': POLICY, **detail}, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
 
 
 def notify(message):
@@ -521,8 +525,9 @@ class BranchDone(Stop):
 class Session:
     """一个平台的一轮：共享一份访问动作预算，统一记账和处理错误"""
 
-    def __init__(self, state, config, platform, budget):
+    def __init__(self, state, config, platform, budget, calibrating=False):
         self.state, self.config, self.platform = state, config, platform
+        self.calibrating, self.failed = calibrating, ''
         self.info = platform_state(state, platform)
         self.id = uuid.uuid4().hex[:8]
         self.budget, self.used, self.unknown = budget, 0, False
@@ -563,6 +568,8 @@ class Session:
         # 先预留：脚本中途被杀也照全额算进 24 小时用量，下一轮不会多出额度
         entry = [now(), allowance]
         self.info['usage'].append(entry)
+        if self.calibrating:
+            self.info['calibration_left'] -= allowance
         save_json(STATE, self.state)
         started = now()
         _, stdout, error = run_cli(full, timeout)
@@ -571,14 +578,17 @@ class Session:
         if unknown:
             usage, self.unknown = allowance, True
         entry[1] = usage  # 实际用量照实记，超出给的额度也不裁
+        if self.calibrating:
+            self.info['calibration_left'] = max(0, self.info['calibration_left'] + allowance - usage)
         self.used += usage
         rows = rows_from(stdout) if rows_from else []
         top = worst([error] + [{'code': row['code']} for row in rows if isinstance(row, dict) and row.get('code')])
         stop, message = self.handle(top, branch)
+        # 顺序：改状态 → 存盘 → 日志 → 通知，后两步出问题也丢不了暂停和记账
+        save_json(STATE, self.state)
         log('action', platform=self.platform, session=self.id, action=args[0], allowance=allowance, used=usage, unknown=unknown,
             groups=(LAST_SUMMARY.get('usage') or {}).get('groups'), run_id=LAST_SUMMARY.get('run_id'),
             started=datetime.fromtimestamp(started).isoformat(timespec='seconds'), seconds=round(now() - started), code=top.get('code'))
-        save_json(STATE, self.state)
         if message:
             notify(message)
         return stdout, stop
@@ -589,6 +599,8 @@ class Session:
         info = self.info
         if not code or code in SOFT:
             return None, None
+        if code not in ENDED:
+            self.failed = code  # 这一轮不算干净，后面再正常收尾也盖不掉
         if code in RISK:
             return Stop('平台要求验证'), incident(self.state, self.platform, error)
         if code in COOLDOWN:
@@ -698,7 +710,8 @@ def open_item(session, topic, keyword, record, relevance, cap=None):
     stdout, stop = session.call(['collect', '--platform', session.platform, '--url', record['url'], '--format', 'json'], 600,
                                 cap=cap, rows_from=parse_lines)
     rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id') and not row.get('code')]
-    meta, _ = archive(session.state, topic, keyword, rows[0] if rows else record, relevance, full=bool(rows))
+    # 被叫停时拿到的可能是没补全的详情：先存下，但不当完整，之后还能再点开
+    meta, _ = archive(session.state, topic, keyword, rows[0] if rows else record, relevance, full=bool(rows) and not stop)
     if stop:
         raise stop
     watch()
@@ -721,9 +734,11 @@ def maybe_open(session, topic, keyword, scored, cap=None):
                   if value >= OPEN and record.get('url') and not session.state['items'].get(record['id'], {}).get('detail')]
     for value, record in pick_weighted(candidates, random.choices(*OPEN_PER_PAGE)[0]):
         before = session.used
-        open_item(session, topic, keyword, record, value, cap() if cap else None)
-        if cap:
-            session.feed_left -= session.used - before
+        try:
+            open_item(session, topic, keyword, record, value, cap() if cap else None)
+        finally:
+            if cap:  # 点开中途被叫停也要扣掉推荐分支已经花的
+                session.feed_left -= session.used - before
 
 
 def file_cards(session, topic, keyword, rows, source='search'):
@@ -797,10 +812,32 @@ def has_input(record):
     return (record.get('subtitles') or {}).get('status') == 'available'
 
 
+def refresh(session):
+    """缺媒体的视频先重新点开补全再转写：还没拿到完整详情（或转写报过媒体不可用）、够相关的，每轮最多两条，照常计预算"""
+    picks = [meta for meta in session.state['items'].values()
+             if meta['platform'] == session.platform and meta.get('type') == 'video' and not meta.get('transcript')
+             and not meta.get('detail') and (meta.get('score') or 0) >= OPEN and meta.get('url') and meta.get('topics')
+             and meta.get('tries', 0) < MAX_TRIES and meta.get('next_try', 0) <= now()]
+    for meta in sorted(picks, key=lambda m: -(m.get('score') or 0))[:REFRESH_PER_SESSION]:
+        record = load_record(meta) or {}
+        if has_input(record):
+            continue
+        pause(short=True)
+        stdout, stop = session.call(['collect', '--platform', session.platform, '--url', meta['url'], '--format', 'json'], 600,
+                                    rows_from=parse_lines)
+        rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id') == record.get('id') and not row.get('code')]
+        if rows:
+            archive(session.state, {'name': meta['topics'][0]}, meta.get('keyword') or '', rows[0], meta.get('score') or OPEN, full=not stop)
+        log('refresh', platform=session.platform, session=session.id, id=record.get('id'), ok=bool(rows))
+        if stop:
+            raise stop
+
+
 def process(session):
     """整理已存的相关材料：视频转文字（有字幕直接用，没字幕的每轮限几条）、图多字少的识别图中文字；
     失败的 30 分钟、2 小时后再试，一共三次；被要求验证、额度或时间到了没跑到的不算失败"""
     session.processing = True
+    refresh(session)
     items = [(rid, meta) for rid, meta in session.state['items'].items()
              if meta['platform'] == session.platform and (meta.get('score') or 0) >= RELEVANT
              and meta.get('tries', 0) < MAX_TRIES and meta.get('next_try', 0) <= now()]
@@ -840,6 +877,9 @@ def process(session):
             meta = session.state['items'][record['id']]
             # 明确试过没成的才算一次；中途停下没轮到的不扣次数
             if record['id'] not in done and (record['id'] in attempted or not stop):
+                failure = next((row.get('code') for row in rows if row['id'] == record['id']), None)
+                if failure in ('unavailable', 'expired'):
+                    meta['detail'] = False  # 媒体地址缺了或过期，下次先重新点开补全
                 meta['tries'] = meta.get('tries', 0) + 1
                 meta['next_try'] = now() + RETRY_DELAYS[min(meta['tries'], len(RETRY_DELAYS)) - 1]
         log(kind, platform=session.platform, session=session.id, asked=len(chosen), done=len(done))
@@ -881,7 +921,9 @@ def check_auth(state, platform):
     _, stdout, error = run_cli(['auth', 'status', '--platform', platform], 120)
     info = platform_state(state, platform)
     if error.get('code') in RISK:
-        notify(incident(state, platform, error))
+        message = incident(state, platform, error)
+        save_json(STATE, state)
+        notify(message)
         return False
     rows = parse_lines(stdout)
     if rows and isinstance(rows[0], dict) and rows[0].get('authenticated'):
@@ -914,10 +956,9 @@ def run_platform(state, config, platform):
         return
     adjust_budget(info)
     budget = min(info['budget'], left_today, info['calibration_left'] if calibrating else math.inf)
-    session = Session(state, config, platform, int(budget))
+    session = Session(state, config, platform, int(budget), calibrating)
     keywords = [(topic, keyword) for topic in topics for keyword in (topic.get('keywords') or [topic['name']])]
     random.shuffle(keywords)
-    serious = False
     try:
         if random.random() < FEED_FIRST:
             scroll_feed(session, topics)
@@ -936,18 +977,16 @@ def run_platform(state, config, platform):
                 scroll_feed(session, topics)
     except Stop as stop:
         session.reason = str(stop)
-        serious = session.reason not in ('预算用完', '这一轮时间到了', '进入静默时段')
-    if not serious:
+    if not session.failed:
         # 预算或时间到了照样整理，整理有单独留的一点预算，多数只用平台字幕和 CDN
         try:
             process(session)
         except Stop as stop:
-            session.reason = session.reason or str(stop)
-    clean = session.reason in ('', '预算用完', '这一轮时间到了', '进入静默时段') and not session.unknown and session.used > 0
+            if session.failed or not session.reason:
+                session.reason = str(stop)
+    clean = not session.failed and not session.unknown and session.used > 0
     if clean:
         info['failures'] = 0
-    if calibrating:
-        info['calibration_left'] = max(0, info['calibration_left'] - session.used)
     info['sessions'] = [e for e in info['sessions'] if now() - e['t'] < 7 * DAY] + [{
         't': now(), 'used': session.used, 'unknown': session.unknown, 'new_relevant': session.new_relevant,
         'processed': session.processed, 'exhausted': session.exhausted, 'pending': session.pending,

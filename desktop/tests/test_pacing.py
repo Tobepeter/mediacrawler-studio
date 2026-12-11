@@ -580,3 +580,35 @@ async def test_visit_rechecks_cooldown_after_queueing(waits, monkeypatch):
         async with pacing.visit('t', 'open'):
             raise AssertionError('不该进到这里')
     assert error.value.code == 'RATE_COOLDOWN'
+
+
+def test_deadline_rejects_inside_reserve_without_leaving_a_placeholder(waits):
+    for offset in (0, 10, 20):
+        reserve('t', 'limited', now=1000 + offset)
+    before = read_state(state_path('t'))
+    try:
+        pacing.configure_cli(deadline=1080)
+        with pytest.raises(CreatorError) as caught:
+            reserve('t', 'limited', now=1030, limit=500)
+        assert caught.value.code == 'DEADLINE_REACHED' and read_state(state_path('t')) == before
+    finally:
+        pacing.configure_cli(reset_usage=True)
+
+
+def test_recheck_waits_for_the_state_lock(waits, monkeypatch):
+    path = state_path('t')
+    path.parent.mkdir(parents=True)
+    path.write_text('{}')
+    held = []
+
+    class Busy:
+        def __enter__(self):
+            held.append(True)
+            raise pacing.Timeout(str(path))
+
+        def __exit__(self, *args):
+            return False
+    monkeypatch.setattr(pacing, 'locked', lambda p: Busy())
+    with pytest.raises(CreatorError) as caught:
+        pacing.recheck('t')
+    assert held and caught.value.code == 'RATE_LIMITED'

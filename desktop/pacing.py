@@ -249,8 +249,13 @@ def guarded_state(path, platform, now):
 def recheck(platform):
     """排队结束、同一动作内的后续请求、打开平台页面前再看一眼冷却；状态读不了时不放行"""
     now = time.time()
+    path = state_path(platform)
     try:
-        state = guarded_state(state_path(platform), platform, now)
+        # 和取名额用同一把锁：修坏文件的间隙里别的进程不能当成没有冷却
+        with locked(path):
+            state = guarded_state(path, platform, now)
+    except Timeout:
+        raise CreatorError('RATE_LIMITED', '节流状态正忙，稍后再试') from None
     except OSError:
         raise CreatorError('STORAGE_ERROR', '节流状态读写失败，这次不访问') from None
     check_cooldown(state, now)
@@ -333,6 +338,10 @@ def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', 
             willing = max(limit or 0, patience)
             if retry_after > max(MAX_WAIT_SECONDS, willing) or (full and retry_after > willing):
                 raise CreatorError('RATE_LIMITED', f'操作太频繁，请约 {math.ceil(retry_after)} 秒后再试', retry_after=math.ceil(retry_after))
+            deadline = cli_policy.get('deadline')
+            if deadline and now + retry_after >= deadline:
+                # 排到的位置在截止之后：不占名额、不发请求
+                raise CreatorError('DEADLINE_REACHED', '排队要等到截止时间之后，这次不再访问')
             start = now + retry_after
             free[group_name] = max(full_at, start) + human_gap(group.gap)
             # 打开页面时已经取了第一页，紧接着的翻页要按翻页间隔来
@@ -429,9 +438,6 @@ def take_turn(platform, group_name, limit=None, background=False, opening=False)
     else:
         wait = reserve(platform, group_name, limit=cli_policy['queue_limit'], limit_code='RATE_WAIT_EXCEEDED', opening=opening)
         cli_policy['queued'] = True
-    if deadline and time.time() + wait >= deadline:
-        # 排到的位置在截止之后：名额作废，不发请求
-        raise CreatorError('DEADLINE_REACHED', '排队要等到截止时间之后，这次不再访问')
     count_action(group_name)
     return wait
 
