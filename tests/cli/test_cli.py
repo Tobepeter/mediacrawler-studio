@@ -259,7 +259,8 @@ def test_output_directory_failure_is_structured_and_releases_lock(tmp_path):
     result = CliRunner().invoke(app, ['collect', '--platform', 'bili', '--query', 'test',
         '--data-dir', str(tmp_path / 'data'), '--output-dir', str(blocked), '--non-interactive'])
     assert result.exit_code == 5
-    assert json.loads(result.stderr)['code'] == 'OUTPUT_ERROR'
+    lines = [json.loads(line) for line in result.stderr.splitlines() if line.startswith('{')]
+    assert lines[-1]['code'] == 'OUTPUT_ERROR' and lines[0]['type'] == 'run-summary'
     assert 'Traceback' not in result.stderr and blocked.read_text() == 'keep'
     recover(tmp_path / 'data', 'bili', 'default')
 

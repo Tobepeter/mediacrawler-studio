@@ -24,6 +24,8 @@ uv run mediacrawler collect --platform bili --url https://www.bilibili.com/video
 - `--non-interactive` 缺登录返回 AUTH_REQUIRED，不等待扫码；平台风控仍可能阻止采集
 - `auth status` 在线检查已有登录；`auth logout` 先在平台页面执行退出并核查登录状态，再关闭浏览器、删除指定 CLI profile，其他账号和 Electron 不受影响
 - stdout 仅输出结果，默认 JSONL；`--format json` 输出数组。stderr 输出进度、二维码及错误
+- 采集类命令（`collect`、`search`、`comments`、`feed`、`transcribe`、`ocr`）结束时在 stderr 输出一行 `{"type": "run-summary", "run_id", "usage": {"groups", "total", "budget"}, "usage_complete"}`：`total` 是这次经节流放行的访问动作数（一次搜索页、详情、评论页、推荐页各记 1，详情内部的有界请求不重复计），同时写进运行目录的 `run.json`；有错误时错误 JSON 仍在它之后、是 stderr 最后一行
+- `--action-budget N` 限制这次最多放行几次访问动作，用完返回 `BUDGET_EXHAUSTED`（不算风控）；节流状态读写失败返回 `STORAGE_ERROR`、拿不到节流锁返回 `RATE_LIMITED`，都不会放行请求；状态文件读不出时按刚被要求验证处理，冷却过后自动恢复
 
 ## 关键词分页（当前支持 dy、bili、xhs）
 

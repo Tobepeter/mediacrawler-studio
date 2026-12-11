@@ -90,6 +90,7 @@ def run(request):
     page = {'next_cursor': None, 'has_more': None}
     items = {}
     complete = False
+    usage = None
     warnings = []
     error = None
     destination = request.get('output_dir')
@@ -164,6 +165,8 @@ def run(request):
                         print(event['message'], file=sys.stderr)
                 elif event['type'] == 'page':
                     page.update(next_cursor=event.get('next_cursor'), has_more=event.get('has_more') is True)
+                elif event['type'] == 'usage':
+                    usage = {key: value for key, value in event.items() if key != 'type'}
                 elif event['type'] == 'creator':
                     page['creator'] = event.get('creator')
                 elif event['type'] == 'download-progress':
@@ -219,7 +222,7 @@ def run(request):
                     (destination / 'results.jsonl').write_text(''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in items.values()), encoding='utf-8')
                 except OSError:
                     error = error or CLIError('OUTPUT_ERROR', run_id)
-            metadata = {'run_id': run_id, 'complete': complete and error is None, 'count': len(items), 'error': error.code if error else None}
+            metadata = {'run_id': run_id, 'complete': complete and error is None, 'count': len(items), 'error': error.code if error else None, 'usage': usage}
             if run_created:
                 try:
                     atomic_json(run_dir / 'run.json', metadata)
@@ -238,6 +241,9 @@ def run(request):
             if interrupt is not None:
                 signal.signal(signal.SIGINT, interrupt)
     values = list(items.values())
+    # 给调度脚本记账：这次实际放行了几次访问动作；worker 没报上来就是用量未知
+    print(json.dumps({'type': 'run-summary', 'run_id': run_id, 'usage': usage, 'usage_complete': usage is not None,
+                      'error': error.code if error else None}, ensure_ascii=False), file=sys.stderr)
     if error is None and page['has_more'] is None:
         page['has_more'] = False
     # 博主和分页搜索需要分页位置；失败时也输出，已取结果可从该位置继续

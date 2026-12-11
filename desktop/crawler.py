@@ -74,7 +74,7 @@ class DesktopCrawler:
         self.client = await getattr(self.crawler, create)(None)
         setattr(self.crawler, attr, self.client)
         if "max_wait" in self.request:
-            configure_cli(self.request["max_wait"], bool(self.request.get("no_throttle")))
+            configure_cli(self.request["max_wait"], bool(self.request.get("no_throttle")), self.request.get("action_budget"))
         pace_client(self.client, self.platform, reporter(self.emit), self.request.get("waitLimit"), bool(self.request.get("background")))
         if self.platform == 'zhihu':
             track_raw(self)

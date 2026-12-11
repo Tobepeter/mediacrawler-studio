@@ -140,8 +140,13 @@ def cli_command():
     return [str(REPO / '.venv' / 'bin' / 'mediacrawler')]
 
 
+# 最近一次 CLI 调用的 run-summary（run_id、实际放行的访问动作数）；没报上来就是 None，按用量未知处理
+LAST_SUMMARY = {}
+
+
 def run_cli(args, timeout):
-    """返回 (退出码, stdout, 错误 JSON)；CLI 的错误在 stderr 最后一行 JSON"""
+    """返回 (退出码, stdout, 错误 JSON)；stderr 里 type=run-summary 的是用量，没有 type、带 code 的是错误"""
+    LAST_SUMMARY.clear()
     try:
         # 定时任务的 PATH 只有系统目录，B 站视频合流要的 FFmpeg 在 Homebrew 里
         env = {**os.environ, 'PATH': os.pathsep.join(['/opt/homebrew/bin', '/usr/local/bin', os.environ.get('PATH', '')])}
@@ -149,14 +154,20 @@ def run_cli(args, timeout):
     except subprocess.TimeoutExpired:
         return 6, '', {'code': 'TASK_TIMEOUT'}
     error = {}
-    for line in reversed(result.stderr.splitlines()):
+    for line in result.stderr.splitlines():
         line = line.strip()
-        if line.startswith('{'):
-            try:
-                error = json.loads(line)
-                break
-            except ValueError:
-                continue
+        if not line.startswith('{'):
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        if value.get('type') == 'run-summary':
+            LAST_SUMMARY.update(value)
+        elif 'type' not in value and value.get('code'):
+            error = value
     if result.returncode and not error:
         error = {'code': 'EXIT_' + str(result.returncode), 'message': result.stderr.strip()[-300:]}
     return result.returncode, result.stdout, error

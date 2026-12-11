@@ -374,24 +374,44 @@ def record_bypass(platform, group_name, now=None):
 
 
 # 命令行按次设置，桌面端不用：只限制开始前的排队，开始后的翻页间隔是任务自身节奏
-cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False}
+cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}}
 
 
-def configure_cli(queue_limit=None, bypass=False):
-    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass)
+def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False):
+    """CLI 一次运行的节流策略；budget 是这次最多放行几次访问动作（U），None 不限"""
+    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget)
+    if reset_usage:
+        cli_policy['used'] = {}
+
+
+def usage():
+    """这次运行里经节流放行的访问动作数，按组分；visit 里的内部请求不重复计"""
+    used = dict(cli_policy['used'])
+    return {'groups': used, 'total': sum(used.values()), 'budget': cli_policy['budget']}
+
+
+def count_action(group_name):
+    used = cli_policy['used']
+    if cli_policy['budget'] is not None and sum(used.values()) >= cli_policy['budget']:
+        raise CreatorError('BUDGET_EXHAUSTED', '这次分到的访问动作已用完')
+    used[group_name] = used.get(group_name, 0) + 1
 
 
 def take_turn(platform, group_name, limit=None, background=False, opening=False):
-    """所有请求拿号的唯一入口，返回需要等待的秒数"""
+    """所有请求拿号的唯一入口，返回需要等待的秒数；放行一次就记一个访问动作，超出预算不放行"""
+    if cli_policy['budget'] is not None and sum(cli_policy['used'].values()) >= cli_policy['budget']:
+        raise CreatorError('BUDGET_EXHAUSTED', '这次分到的访问动作已用完')
     if cli_policy['bypass']:
         record_bypass(platform, group_name)
-        return 0
-    if limit is not None or cli_policy['queue_limit'] is None:
-        return reserve(platform, group_name, limit=limit, background=background, opening=opening)
-    if cli_policy['queued']:
-        return reserve(platform, group_name, opening=opening, patience=cli_policy['queue_limit'])
-    wait = reserve(platform, group_name, limit=cli_policy['queue_limit'], limit_code='RATE_WAIT_EXCEEDED', opening=opening)
-    cli_policy['queued'] = True
+        wait = 0
+    elif limit is not None or cli_policy['queue_limit'] is None:
+        wait = reserve(platform, group_name, limit=limit, background=background, opening=opening)
+    elif cli_policy['queued']:
+        wait = reserve(platform, group_name, opening=opening, patience=cli_policy['queue_limit'])
+    else:
+        wait = reserve(platform, group_name, limit=cli_policy['queue_limit'], limit_code='RATE_WAIT_EXCEEDED', opening=opening)
+        cli_policy['queued'] = True
+    count_action(group_name)
     return wait
 
 

@@ -18,6 +18,9 @@ async def execute(request, emit):
             pass
 
     run_dir = Path(request['run_dir'])
+    # 节流策略和动作预算在最前面配好：transcribe/ocr --input 走下载快路径，不经过 crawler.setup
+    from desktop.pacing import configure_cli
+    configure_cli(request.get('max_wait'), bool(request.get('no_throttle')), request.get('action_budget'), reset_usage=True)
 
     async def heartbeat():
         while True:
@@ -145,6 +148,11 @@ async def execute(request, emit):
         await asyncio.gather(beat, return_exceptions=True)
 
 
+def pacing_usage():
+    from desktop.pacing import usage
+    return usage()
+
+
 def main(path):
     import logging
     logging.disable(logging.CRITICAL)
@@ -172,8 +180,10 @@ def main(path):
     try:
         with FileLock(request['worker_lock'], timeout=0):
             items = asyncio.run(execute(request, emit))
+        emit('usage', **pacing_usage())
         emit('complete', items=items)
     except Exception as error:
+        emit('usage', **pacing_usage())
         from desktop.paging import CreatorError
         code = error.code if isinstance(error, CreatorError) else str(error)
         if not code.isupper() or len(code) > 60:

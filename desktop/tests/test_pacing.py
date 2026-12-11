@@ -74,7 +74,7 @@ def test_big_bucket_waits_only_as_long_as_the_caller_accepts(waits):
 
 
 def test_cli_max_wait_covers_the_big_bucket_before_and_after_start(waits, monkeypatch):
-    monkeypatch.setattr(pacing, 'cli_policy', {'queue_limit': None, 'queued': False, 'bypass': False})
+    monkeypatch.setattr(pacing, 'cli_policy', {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}})
     monkeypatch.setattr(pacing.time, 'time', lambda: 1030)
     for offset in (0, 10, 20):
         reserve('t', 'limited', now=1000 + offset)
@@ -515,3 +515,28 @@ def test_human_gap_is_long_tailed_but_never_below_low():
     assert min(samples) >= 12
     assert 0.03 < sum(value > 20 for value in samples) / len(samples) < 0.15
     assert 15 < sum(samples) / len(samples) < 20
+
+
+def test_take_turn_counts_actions_and_stops_at_budget(waits):
+    pacing.configure_cli(budget=2, reset_usage=True)
+    try:
+        pacing.take_turn('t', 'limited')
+        pacing.take_turn('t', 'roomy')
+        with pytest.raises(CreatorError) as error:
+            pacing.take_turn('t', 'roomy')
+        assert error.value.code == 'BUDGET_EXHAUSTED'
+        assert pacing.usage() == {'groups': {'limited': 1, 'roomy': 1}, 'total': 2, 'budget': 2}
+    finally:
+        pacing.configure_cli(reset_usage=True)
+
+
+async def test_visit_counts_once_for_inner_requests(waits):
+    pacing.configure_cli(reset_usage=True)
+    try:
+        inner = pacing.paced(AsyncMock(return_value={}), 't', Route('open'))
+        async with pacing.visit('t', 'open'):
+            await inner()
+            await inner()
+        assert pacing.usage()['total'] == 1
+    finally:
+        pacing.configure_cli(reset_usage=True)
