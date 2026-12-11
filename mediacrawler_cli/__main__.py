@@ -286,6 +286,27 @@ def comments_command(source: str = typer.Option(..., help='作品页面链接'),
            non_interactive=non_interactive, qr=qr, timeout=timeout, verbose=verbose, format=format, max_wait=max_wait, no_throttle=no_throttle)
 
 
+@app.command('feed')
+def feed_command(cursor: Optional[str] = typer.Option(None, help='上一页返回的 next_cursor'),
+                 platform: str = 'dy', profile: str = 'default', data_dir: Optional[str] = None,
+                 non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
+                 timeout: int = typer.Option(180, min=1), max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
+                 format: str = 'jsonl'):
+    """刷一页首页推荐，支持 B 站、抖音、小红书、知乎
+
+    feed --platform dy
+
+    feed --platform dy --cursor '上一页的 next_cursor'
+
+    和桌面端推荐流同一套实现，只返回卡片字段（标题、作者、链接、封面、点赞），要正文和字幕再用 collect --url
+    """
+    from desktop.paging import FEED_PLATFORMS
+    if platform not in FEED_PLATFORMS:
+        raise typer.BadParameter('推荐支持：' + ', '.join(FEED_PLATFORMS))
+    invoke('feed', platform, profile, data_dir, cursor=cursor, paged=True, non_interactive=non_interactive, qr=qr,
+           timeout=timeout, verbose=verbose, format=format, max_wait=max_wait, no_throttle=no_throttle)
+
+
 @app.command('transcribe')
 def transcribe_command(file: Optional[str] = typer.Option(None, '--file', help='本地音视频文件'),
                        source: Optional[str] = typer.Option(None, help='作品页面链接，下载最低画质后转写'),

@@ -5,6 +5,7 @@
 - 节奏：每个平台一个速度档（每批取几条），干净跑两批升一档；被要求验证立刻停这个平台，
   每批条数减半，记下天花板（之后最多升到前一档）和出事前 24 小时的总量（之后 24 小时最多取它的八成）；
   一天内再出事说明平台还在盯着，不再压低上限，直接停到第二天；批与批之间、命令与命令之间的间隔有长有短
+- 每批每个平台是一次“刷手机”：可能先刷首页推荐，搜一到几个词，搜完随手点开几条看一会儿，可能最后再刷会儿首页
 - 前 8 批每 30 到 60 分钟一批，方便观察；之后每 1.5 到 4 小时一批，深夜休息
 
 用法：
@@ -57,8 +58,13 @@ WAIT_START, WAIT_MAX = 300, 1800
 # 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；搜完像人一样随手点开几条，偶尔翻一页评论
 JITTER = (0.75, 1.15)
 SIT_OUT = 0.15
-OPEN_COUNTS = ([0, 1, 2, 3], [2, 4, 3, 1])  # 点开几条和对应权重
+OPEN_COUNTS = ([0, 1, 2, 3], [2, 4, 3, 1])  # 搜完点开几条和对应权重
 READ_COMMENTS = 0.3
+# 先刷会儿首页再搜的概率（也是对照：刷没刷都记下来），搜完再刷一会儿的概率；刷几页、点开几条
+FEED_FIRST, FEED_LAST = 0.6, 0.3
+FEED_PAGES = [1, 1, 2, 2, 3]
+FEED_OPENS = ([0, 1, 2], [3, 4, 2])
+WATCH_MEDIAN, WATCH_MAX = 40, 300  # 点开后看多久（秒）
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -378,9 +384,17 @@ def grow_cap(info):
         log('cap-up', daily_cap=info['daily_cap'])
 
 
-def browse(platform, records):
-    """搜完像人一样随手点开几条看看，偶尔翻一页评论；点几条、点哪条、看多久都随机。平台要求验证或掉登录时返回错误"""
-    picks = random.sample(records, min(random.choices(*OPEN_COUNTS)[0], len(records)))
+def watch():
+    """点开后像人一样看一会儿：多数几十秒，偶尔看好几分钟"""
+    if os.environ.get('TOPIC_FAST'):
+        return
+    time.sleep(min(random.lognormvariate(math.log(WATCH_MEDIAN), 0.8), WATCH_MAX))
+
+
+def open_some(platform, records, counts=None):
+    """随手点开几条看看，偶尔翻一页评论；点几条、点哪条、看多久都随机。平台要求验证或掉登录时返回错误"""
+    choices, weights = counts or OPEN_COUNTS
+    picks = random.sample(records, min(random.choices(choices, weights)[0], len(records)))
     for record in picks:
         if not record.get('url'):
             continue
@@ -396,27 +410,85 @@ def browse(platform, records):
             log('browse', platform=platform, action=step[0], seconds=round(now() - started), code=error.get('code'))
             if error.get('code') in RISK | {'AUTH_REQUIRED'}:
                 return error
+            if step[0] == 'collect':
+                watch()
     return {}
 
 
+def scroll_feed(platform):
+    """刷 1 到 3 页首页推荐，顺手点开其中几条；推荐的内容不存，只是像人一样逛"""
+    cursor, cards = None, []
+    for index in range(random.choice(FEED_PAGES)):
+        if index:
+            pause(short=True)
+        args = ['feed', '--platform', platform, '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '600']
+        _, stdout, error = run_cli(args + (['--cursor', cursor] if cursor else []), 600)
+        log('feed', platform=platform, page=index + 1, code=error.get('code'))
+        if error.get('code') in RISK | {'AUTH_REQUIRED'}:
+            return error
+        try:
+            payload = json.loads(stdout) if stdout.strip() else {}
+        except ValueError:
+            payload = {}
+        if error.get('code') or not isinstance(payload, dict):
+            break  # 旧版 CLI 没有 feed、或者别的小毛病：这次不逛了，不算出事
+        cards += [card for card in payload.get('items', []) if isinstance(card, dict)]
+        cursor = (payload.get('page') or {}).get('next_cursor')
+        if not cursor:
+            break
+    return open_some(platform, cards, FEED_OPENS) if cards else {}
+
+
 def run_platform(state, config, platform):
+    """一个平台的一次“刷手机”：可能先刷会儿首页，搜一到几个词，每次搜完点开几条看看，可能最后再刷会儿首页
+    档位决定每次搜几条、最多搜几个词；整轮都干净才算一次干净"""
     info = platform_state(state, platform)
     if now() < info['paused_until']:
         log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
         return
     relax_ceiling(info)
     grow_cap(info)
+    fed = random.random() < FEED_FIRST
+    if fed:
+        error = scroll_feed(platform)
+        if error:
+            return apply_outcome(state, platform, 'error', error, 0)
+        pause(short=True)
+    results = []
+    for index in range(random.randint(1, 1 + info['level'] // 3)):
+        if index:
+            pause()
+        result = search_once(state, config, platform, info, fed, index)
+        if result == 'stop':
+            return
+        if result == 'skip':
+            break
+        results.append(result)
+    if results and random.random() < FEED_LAST:
+        pause(short=True)
+        error = scroll_feed(platform)
+        if error:
+            return apply_outcome(state, platform, 'error', error, 0)
+    if results and all(result == 'ok' for result in results):
+        apply_outcome(state, platform, 'ok', {}, 0)
+    elif results:
+        # 拿到了一部分，不升档也不降档
+        info['streak'] = 0
+
+
+def search_once(state, config, platform, info, fed, index):
+    """搜一次并点开几条；返回 ok、partial（拿到一部分）、skip（量用完）或 stop（出事，已按规则处理）"""
     limit = max(3, round(LEVELS[info['level']] * random.uniform(*JITTER)))
     if info['daily_cap']:
         left = info['daily_cap'] - volume(info)
         if left < LEVELS[0]:
             # 量用完不算失败，不动档位，等旧记录滑出 24 小时
             log('skip', platform=platform, reason='近 24 小时的量已到上限', cap=info['daily_cap'])
-            return
+            return 'skip'
         limit = min(limit, left)
     picked = pick_query(state, config, platform)
     if not picked:
-        return
+        return 'skip'
     topic, keyword, cursor = picked
     risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
     key = f'{platform}|{topic["name"]}|{keyword}'
@@ -461,8 +533,8 @@ def run_platform(state, config, platform):
         info['history'].append([now(), len(records)])
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
         got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
-        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before)
-    enrich_error = browse(platform, records) if records and error.get('code') not in RISK else {}
+        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before, fed=fed, nth=index + 1)
+    enrich_error = open_some(platform, records) if records and error.get('code') not in RISK else {}
     if fresh and not enrich_error:
         _, enrich_error = enrich(state, platform, fresh, config)
     risk = error if error.get('code') else enrich_error
@@ -475,15 +547,14 @@ def run_platform(state, config, platform):
         else:
             info['local_top'] = info['level'] = max(0, info['level'] - 1)
             log('level-down', platform=platform, level=info['level'] + 1, reason='排队到顶也等不够本机额度')
-    elif risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
+        return 'partial'
+    if risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
         apply_outcome(state, platform, 'error', risk, len(records))
-    elif not records:
+        return 'stop'
+    if not records:
         apply_outcome(state, platform, 'empty', {}, 0)
-    elif error.get('code') == 'PARTIAL_RESULT':
-        # 拿到了一部分，不升档也不降档
-        platform_state(state, platform)['streak'] = 0
-    else:
-        apply_outcome(state, platform, 'ok', {}, len(records))
+        return 'stop'
+    return 'partial' if error.get('code') == 'PARTIAL_RESULT' else 'ok'
 
 
 def in_quiet(config, moment):
@@ -538,15 +609,16 @@ def clue_rows():
         events = [json.loads(line) for line in LOG.read_text(encoding='utf-8').splitlines() if line.strip()]
     except (OSError, ValueError):
         return {}
-    searches = [e for e in events if e.get('event') == 'search' or (e.get('event') == 'browse' and e.get('code') in RISK)]
+    searches = [e for e in events if e.get('event') == 'search' or (e.get('event') in ('browse', 'feed') and e.get('code') in RISK)]
     table, seen, last_risk, done = {}, {}, {}, []
     for event in searches:
         platform = event['platform']
         moment = datetime.fromisoformat(event['time'])
         t = moment.timestamp()
         risky = event.get('code') in RISK
-        if event['event'] == 'browse':
-            cell = table.setdefault(platform, {}).setdefault('点开作品', {}).setdefault('点开或看评论时被拦', [0, 0])
+        if event['event'] in ('browse', 'feed'):
+            bucket = '刷首页时被拦' if event['event'] == 'feed' else '点开或看评论时被拦'
+            cell = table.setdefault(platform, {}).setdefault('刷首页和点开', {}).setdefault(bucket, [0, 0])
             cell[0] += 1
             cell[1] += 1
             last_risk[platform] = t
@@ -564,6 +636,9 @@ def clue_rows():
             '时段': '凌晨 0–7' if moment.hour < 7 else '上午 7–12' if moment.hour < 12 else '下午 12–18' if moment.hour < 18 else '晚上 18–24',
             '翻页方式': {'fresh': '新词第一页', 'resume': '接着旧搜索翻', 'restart': '旧词重新从第一页'}.get(paging, paging),
         }
+        if event.get('fed') is not None:
+            groups['搜之前刷没刷首页'] = '刷了' if event['fed'] else '没刷'
+            groups['这轮第几次搜'] = '第 1 次' if event.get('nth', 1) == 1 else '第 2 次以后'
         for name, bucket in groups.items():
             cell = table.setdefault(platform, {}).setdefault(name, {}).setdefault(bucket, [0, 0])
             cell[0] += 1

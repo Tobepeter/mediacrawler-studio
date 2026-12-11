@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,11 @@ def runner(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, 'notify', lambda message: None)
     monkeypatch.setattr(module, 'pause', lambda short=False: None)
+    monkeypatch.setattr(module, 'watch', lambda: None)
+    # 刷首页和一轮搜几次是随机的，各自单独测；这里固定成不刷首页、一轮只搜一次
+    monkeypatch.setattr(module, 'FEED_FIRST', 0)
+    monkeypatch.setattr(module, 'FEED_LAST', 0)
+    monkeypatch.setattr(module.random, 'randint', lambda low, high: low)
     clock = {'t': 1_000_000.0}
     monkeypatch.setattr(module, 'now', lambda: clock['t'])
     module.clock_state = clock
@@ -85,7 +91,8 @@ def test_stale_cursor_coin_flips_restart_or_resume(runner, monkeypatch):
     calls = []
     monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args) or (0, '{}', {}))
     config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['dy']}]}
-    flips = iter([0.2, 0.8])
+    # 每轮先掷一次刷不刷首页（已固定不刷），再掷翻页对照
+    flips = itertools.chain([0.5, 0.2, 0.5, 0.8], itertools.repeat(0.5))
     monkeypatch.setattr(runner.random, 'random', lambda: next(flips))
     runner.run_platform(state, config, 'dy')
     runner.run_platform(state, config, 'dy')
@@ -178,3 +185,44 @@ def test_browse_opens_some_results_after_search(runner, monkeypatch):
                         ((0, payload.replace('dy:', 'dy:x'), {}) if args[0] == 'search' else (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'})))
     runner.run_platform(state, config, 'dy')
     assert calls == ['search', 'collect'] and runner.platform_state(state, 'dy')['pause_reason'] == '平台要求验证'
+
+
+def test_session_scrolls_feed_and_searches_several_times(runner, monkeypatch):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'bili')
+    info['level'] = 6
+    monkeypatch.setattr(runner, 'FEED_FIRST', 1)
+    monkeypatch.setattr(runner, 'FEED_LAST', 1)
+    monkeypatch.setattr(runner, 'FEED_PAGES', [2])
+    monkeypatch.setattr(runner, 'FEED_OPENS', ([1], [1]))
+    monkeypatch.setattr(runner, 'OPEN_COUNTS', ([0], [1]))
+    monkeypatch.setattr(runner, 'READ_COMMENTS', 0)
+    monkeypatch.setattr(runner.random, 'randint', lambda low, high: high)
+    monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
+    counter = itertools.count()
+    def fake(args, timeout):
+        calls.append(args[0])
+        if args[0] == 'feed':
+            return 0, '{"items": [{"id": "bili:f", "url": "https://www.bilibili.com/video/av1"}], "page": {"next_cursor": "n"}}', {}
+        if args[0] == 'search':
+            n = next(counter)
+            return 0, '{"items": [{"id": "bili:%d", "platform": "bili", "title": "t"}]}' % n, {}
+        return 0, '', {}
+    calls = []
+    monkeypatch.setattr(runner, 'run_cli', fake)
+    config = {'topics': [{'name': '题', 'keywords': ['a', 'b'], 'platforms': ['bili']}]}
+    runner.run_platform(state, config, 'bili')
+    # 刷两页首页点开一条，档位 7 最多搜 3 次，最后再刷两页点开一条；整轮干净只算一次
+    assert calls == ['feed', 'feed', 'collect', 'search', 'search', 'search', 'feed', 'feed', 'collect']
+    assert info['streak'] == 1
+    events = [__import__('json').loads(line) for line in runner.LOG.read_text(encoding='utf-8').splitlines()]
+    assert [e['nth'] for e in events if e['event'] == 'search'] == [1, 2, 3] and all(e['fed'] for e in events if e['event'] == 'search')
+
+
+def test_feed_verification_stops_session(runner, monkeypatch):
+    state = runner.fresh_state()
+    monkeypatch.setattr(runner, 'FEED_FIRST', 1)
+    calls = []
+    monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
+    runner.run_platform(state, {'topics': [{'name': '题', 'keywords': ['a'], 'platforms': ['dy']}]}, 'dy')
+    assert calls == ['feed'] and runner.platform_state(state, 'dy')['pause_reason'] == '平台要求验证'

@@ -101,3 +101,15 @@ def test_success_without_page_info_means_no_more(tmp_path, monkeypatch, capsys):
     run(request(tmp_path, mode='creator'))
     page = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert page['has_more'] is False and page['complete'] is True
+
+
+def test_feed_command_passes_cursor_and_rejects_unsupported_platform(monkeypatch):
+    import mediacrawler_cli.__main__ as cli
+    from typer.testing import CliRunner
+    calls = []
+    monkeypatch.setattr(cli, 'invoke', lambda action, platform, profile, data_dir, **options: calls.append((action, platform, options)))
+    runner = CliRunner()
+    assert runner.invoke(cli.app, ['feed', '--platform', 'dy', '--cursor', 'next', '--non-interactive']).exit_code == 0
+    assert calls[0][0] == 'feed' and calls[0][1] == 'dy' and calls[0][2]['cursor'] == 'next' and calls[0][2]['paged'] is True
+    assert runner.invoke(cli.app, ['feed', '--platform', 'tieba']).exit_code != 0
+    assert len(calls) == 1

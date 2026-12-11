@@ -111,6 +111,11 @@ async def execute(request, emit):
                     page = await comment_page(CommentCollector(request['platform'], crawler.client, crawler.store), record, state.get('c'), request.get('parent'))
                     emit('page', next_cursor=encode_cursor('comments', c=page['nextCursor']) if page['hasMore'] else None, has_more=page['hasMore'])
                     return page['comments']
+                if request['action'] == 'feed':
+                    from desktop.creators import load_feed
+                    page = await load_feed(crawler, request.get('cursor'))
+                    emit('page', next_cursor=page['next_cursor'], has_more=page['has_more'])
+                    return page['items']
                 if request['action'] == 'creator-search':
                     from desktop.creators import search_creators
                     page = await search_creators(crawler, request['query'], request['limit'], request.get('cursor'))
