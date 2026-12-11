@@ -3,9 +3,9 @@ import asyncio
 import re
 from playwright.async_api import Error as PlaywrightError
 from urllib.parse import urlparse
-from time import perf_counter
+from time import perf_counter, time
 from desktop.login_flow import open_login, SESSION_COOKIES
-from desktop.pacing import configure_cli, log_only, pace_client, reporter, throttle_detail
+from desktop.pacing import PLATFORMS, check_cooldown, configure_cli, log_only, pace_client, read_state, reporter, state_path, throttle_detail
 from desktop.paging import PAGED_SEARCH_PLATFORMS, CreatorError
 import config
 from desktop.links import resolve_link
@@ -19,6 +19,9 @@ from desktop.page_context import PageContext
 from desktop.native_platforms import create_native
 from desktop.extra_platforms import ExtraCollector
 from var import crawler_type_var, source_keyword_var, request_keyword_var
+
+# 冷却期间仍要能打开平台页面的动作
+SETUP_IN_COOLDOWN = ('login', 'status', 'logout', 'connect', 'check', 'feature-check')
 
 
 class DesktopCrawler:
@@ -63,6 +66,9 @@ class DesktopCrawler:
         reusable = (self.request.get('reusePage') and current.scheme == 'https'
                     and (current.hostname or '').removeprefix('www.') == (destination.hostname or '').removeprefix('www.'))
         if not reusable:
+            if self.platform in PLATFORMS and self.request.get('action') not in SETUP_IN_COOLDOWN and not self.request.get('no_throttle'):
+                # 已知在冷却就别再打开平台页面；登录、查状态、退出、诊断不拦，免得冷却期间登不上
+                check_cooldown(read_state(state_path(self.platform)), time())
             await self.page.goto(self.crawler.index_url, wait_until="domcontentloaded", timeout=15000)
         self.emit('timing', stage='page-ready', milliseconds=round((perf_counter() - started) * 1000), reused=bool(reusable))
         self.client = await getattr(self.crawler, create)(None)

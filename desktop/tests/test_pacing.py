@@ -163,8 +163,19 @@ def test_processes_hitting_verification_together_count_once(waits):
     assert start_cooldown('t', now=1101) == 200
 
 
-@pytest.mark.parametrize('content', ['{broken', '[]', '{"free_at":"x","used":["y"],"blocked_until":null}', '{"used":{"limited":5}}', '{"free_at":{"one":"x"}}'])
-def test_corrupt_state_resets(waits, content):
+@pytest.mark.parametrize('content', ['{broken', '[]'])
+def test_unreadable_state_counts_as_cooldown(waits, content):
+    path = state_path('t')
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+    with pytest.raises(CreatorError) as error:
+        reserve('t', 'limited', now=1000)
+    assert error.value.code == 'RATE_COOLDOWN' and read_state(path)['blocked_until'] == 1100
+    assert reserve('t', 'limited', now=1101) == 0
+
+
+@pytest.mark.parametrize('content', ['{"free_at":"x","used":["y"],"blocked_until":null}', '{"used":{"limited":5}}', '{"free_at":{"one":"x"}}'])
+def test_malformed_fields_reset(waits, content):
     path = state_path('t')
     path.parent.mkdir(parents=True)
     path.write_text(content)
@@ -177,18 +188,34 @@ def test_clock_jump_does_not_block(waits):
     assert reserve('t', 'one', now=1000) == 0
 
 
-def test_unwritable_state_fails_open(waits, tmp_path, monkeypatch):
+def test_unwritable_state_fails_closed(waits, tmp_path, monkeypatch):
     blocker = tmp_path / 'file'
     blocker.write_text('')
     monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(blocker))
-    assert reserve('t', 'one', now=1000) == 0
+    with pytest.raises(CreatorError) as error:
+        reserve('t', 'one', now=1000)
+    assert error.value.code == 'STORAGE_ERROR'
 
 
-def test_lock_timeout_waits_the_slowest_gap(waits, monkeypatch):
+def test_lock_timeout_does_not_let_request_through(waits, monkeypatch):
     def busy(path):
         raise pacing.Timeout('lock')
     monkeypatch.setattr('desktop.pacing.locked', busy)
-    assert reserve('t', 'one', now=1000) == 10
+    with pytest.raises(CreatorError) as error:
+        reserve('t', 'one', now=1000)
+    assert error.value.code == 'RATE_LIMITED' and error.value.retry_after == 10
+
+
+async def test_cooldown_started_while_queued_stops_the_request(waits, monkeypatch):
+    original = AsyncMock(return_value={})
+    call = pacing.paced(original, 't', Route('one'))
+    monkeypatch.setattr(pacing, 'take_turn', lambda *args, **kwargs: 5)
+    async def sleep(seconds):
+        pacing.start_cooldown('t')
+    monkeypatch.setattr('desktop.pacing.asyncio.sleep', sleep)
+    with pytest.raises(CreatorError) as error:
+        await call()
+    assert error.value.code == 'RATE_COOLDOWN' and original.await_count == 0
 
 
 async def requester():

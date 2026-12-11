@@ -135,12 +135,11 @@ def test_full_batch_over_local_quota_waits_longer_then_caps(runner, monkeypatch)
     monkeypatch.setattr(runner, 'run_cli', fake)
     monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
     config = {'topics': [{'name': '题', 'keywords': ['词'], 'platforms': ['bili']}]}
-    for _ in range(3):
+    for _ in range(2):
         runner.run_platform(state, config, 'bili')
-    # 排队时长翻倍，档位不动，也不暂停
-    assert waits == [300, 600, 1200] and info['level'] == 7 and info['paused_until'] == 0
-    runner.run_platform(state, config, 'bili')
-    assert waits[-1] == 1800 and (info['level'], info['local_top']) == (6, 6)
+    # 排队时长翻倍到 CLI 上限 600，档位不动，也不暂停；到顶还不够才退一档封顶
+    assert waits == [300, 600] and info['paused_until'] == 0
+    assert (info['level'], info['local_top']) == (6, 6)
     for _ in range(3):
         runner.apply_outcome(state, 'bili', 'ok', {}, 32)
     assert info['level'] == 6
@@ -226,3 +225,76 @@ def test_feed_verification_stops_session(runner, monkeypatch):
     monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or (0, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
     runner.run_platform(state, {'topics': [{'name': '题', 'keywords': ['a'], 'platforms': ['dy']}]}, 'dy')
     assert calls == ['feed'] and runner.platform_state(state, 'dy')['pause_reason'] == '平台要求验证'
+
+
+def test_every_command_the_runner_builds_parses_with_real_cli(runner, monkeypatch):
+    """脚本拼出来的参数要过真实 CLI 的参数校验，不能只靠假 run_cli"""
+    import mediacrawler_cli.__main__ as cli
+    from typer.testing import CliRunner
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    info.update(level=6, max_wait=10 ** 6)
+    state['incidents'].append({'time': runner.now(), 'platform': 'dy', 'code': 'SEARCH_VERIFICATION_REQUIRED', 'level': 1})
+    state['cursors']['dy|题|a'] = 'c'
+    for name, value in (('FEED_FIRST', 1), ('FEED_LAST', 1), ('FEED_PAGES', [2]), ('FEED_OPENS', ([1], [1])), ('OPEN_COUNTS', ([1], [1])), ('READ_COMMENTS', 1)):
+        monkeypatch.setattr(runner, name, value)
+    monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
+    built = []
+    video = '{"id": "dy:1", "platform": "dy", "title": "t", "contentType": "video", "url": "https://www.douyin.com/video/1", "images": ["a", "b"]}'
+    def fake(args, timeout):
+        built.append(args)
+        if args[0] == 'feed':
+            return 0, '{"items": [{"id": "dy:f", "url": "https://www.douyin.com/video/2"}], "page": {"next_cursor": "n"}}', {}
+        if args[0] == 'search':
+            return 0, '{"items": [%s]}' % video, {}
+        return 0, '', {}
+    monkeypatch.setattr(runner, 'run_cli', fake)
+    runner.run_platform(state, {'topics': [{'name': '题', 'keywords': ['a'], 'platforms': ['dy']}]}, 'dy')
+    assert {args[0] for args in built} >= {'feed', 'search', 'collect', 'comments', 'transcribe'}
+    calls = []
+    monkeypatch.setattr(cli, 'invoke', lambda *a, **kw: calls.append(a))
+    monkeypatch.setattr(cli, 'load_records', lambda input, platform: ([], platform or 'dy'), raising=False)
+    for args in built:
+        if args[0] in ('transcribe', 'ocr'):
+            continue  # 这两个要读输入文件，参数另由 max-wait 校验覆盖
+        result = CliRunner().invoke(cli.app, args)
+        assert result.exit_code == 0, (args, result.output)
+    assert all(int(args[args.index('--max-wait') + 1]) <= 600 for args in built if '--max-wait' in args)
+
+
+def test_broken_state_stops_instead_of_resetting(runner, monkeypatch):
+    runner.RUN_DIR.mkdir(parents=True, exist_ok=True)
+    runner.STATE.write_text('{"batches": 3, "platforms": {', encoding='utf-8')
+    notes = []
+    monkeypatch.setattr(runner, 'notify', notes.append)
+    for _ in range(2):
+        with pytest.raises(SystemExit):
+            runner.load_strict(runner.STATE, None)
+    assert len(notes) == 1 and runner.STATE.read_text(encoding='utf-8').startswith('{"batches": 3')
+    assert runner.load_strict(runner.ROOT / 'missing.json', {'ok': 1}) == {'ok': 1}
+
+
+def test_verification_in_any_step_stops_follow_up_requests(runner, monkeypatch):
+    state = runner.fresh_state()
+    monkeypatch.setattr(runner, 'OPEN_COUNTS', ([1], [1]))
+    monkeypatch.setattr(runner, 'READ_COMMENTS', 0)
+    monkeypatch.setattr(runner, 'item_folder', lambda topic, record: runner.ROOT / record['id'].replace(':', '_'))
+    video = '{"items": [{"id": "dy:%s", "platform": "dy", "title": "t", "contentType": "video", "url": "https://www.douyin.com/video/1"}]}'
+    config = {'topics': [{'name': '题', 'keywords': ['a'], 'platforms': ['dy']}]}
+    cases = [
+        # 搜索拿到一部分就被要求验证：不再点开、不再转写
+        (lambda args: (5, video % 1, {'code': 'SEARCH_VERIFICATION_REQUIRED'}), ['search']),
+        # 搜索本机额度用满，点开时被要求验证：按平台验证处理，不当本机额度
+        (lambda args: (5, video % 2, {'code': 'RATE_LIMITED'}) if args[0] == 'search' else (5, '', {'code': 'SEARCH_VERIFICATION_REQUIRED'}), ['search', 'collect']),
+        # 转写逐条报验证：也算出事
+        (lambda args: (0, video % 3, {'code': 'PARTIAL_RESULT'}) if args[0] == 'search' else
+            ((0, '{"id": "dy:3", "code": "SEARCH_VERIFICATION_REQUIRED"}', {}) if args[0] == 'transcribe' else (0, '', {})), ['search', 'collect', 'transcribe']),
+    ]
+    for respond, expected in cases:
+        state['platforms'].clear()
+        state['incidents'].clear()
+        calls = []
+        monkeypatch.setattr(runner, 'run_cli', lambda args, timeout: calls.append(args[0]) or respond(args))
+        assert runner.search_once(state, config, 'dy', runner.platform_state(state, 'dy'), False, 0) == 'stop'
+        assert calls == expected
+        assert runner.platform_state(state, 'dy')['pause_reason'] == '平台要求验证'

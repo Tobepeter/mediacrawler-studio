@@ -230,6 +230,21 @@ def read_state(path):
     return value if isinstance(value, dict) else {}
 
 
+def guarded_state(path, platform, now):
+    """取名额前读状态：文件在但读不出来时，不能当成没有冷却，按刚出事处理并写回，冷却过后自己恢复"""
+    try:
+        value = json.loads(path.read_text())
+        if isinstance(value, dict):
+            return value
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        pass
+    state = {'blocked_until': now + (PLATFORMS[platform].cooldown or 600)}
+    write_state(path, state)
+    return state
+
+
 def write_state(path, state):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(state))
@@ -278,7 +293,7 @@ def check_cooldown(state, now):
 
 
 def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', background=False, opening=False, patience=0):
-    """从组里取一个名额并返回需要等待的秒数；状态文件异常时放行，不阻断采集
+    """从组里取一个名额并返回需要等待的秒数；状态读写不了或锁一直被占时不放行，宁可这次不访问
     limit 是调用方能接受的等待上限，超过时不占名额，抛 limit_code
     patience 用于已经开始的任务：单次等待或大桶恢复超过它时才抛 RATE_LIMITED"""
     now = time.time() if now is None else now
@@ -286,7 +301,7 @@ def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', 
     path = state_path(platform)
     try:
         with locked(path):
-            state = read_state(path)
+            state = guarded_state(path, platform, now)
             check_cooldown(state, now)
             free, used = mapping(state, 'free_at'), mapping(state, 'used')
             full_at = bucket_full_at(free, group_name, now)
@@ -314,10 +329,10 @@ def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', 
                 used[pool] = stamps + [start]
             write_state(path, {**state, 'free_at': free, 'used': used})
     except Timeout:
-        # 锁被占太久说明其他进程正在密集请求，按最慢的间隔等，不直接放行
-        return group.gap[1]
+        # 拿不到锁就确认不了冷却和额度，这次不访问，稍后再试
+        raise CreatorError('RATE_LIMITED', '节流状态正忙，稍后再试', retry_after=math.ceil(group.gap[1])) from None
     except OSError:
-        return 0
+        raise CreatorError('STORAGE_ERROR', '节流状态读写失败，为免失控先不访问平台') from None
     return retry_after
 
 
@@ -513,6 +528,13 @@ def paced(original, platform, route=None, report=None, limit=None, background=Fa
         if report and wait >= 1:
             report('pacing-wait', key=platform, group=group, seconds=round(wait, 1))
         await asyncio.sleep(wait)
+        if wait and not cli_policy['bypass']:
+            # 排队期间别的请求可能刚触发验证，还没发出去的就停住
+            try:
+                check_cooldown(read_state(state_path(platform)), time.time())
+            except CreatorError as error:
+                record(error.code, wait)
+                raise
         token = holding.set(True)
         started = time.monotonic()
         spent = lambda: round((time.monotonic() - started) * 1000)
@@ -592,3 +614,5 @@ async def wait_turn(platform, report=None):
     if report and wait >= 1:
         report('pacing-wait', key=platform, group=OTHER, seconds=round(wait, 1))
     await asyncio.sleep(wait)
+    if wait and not cli_policy['bypass']:
+        check_cooldown(read_state(state_path(platform)), time.time())

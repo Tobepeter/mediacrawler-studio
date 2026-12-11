@@ -53,8 +53,8 @@ RELAX_DAYS = 3
 # 在被要求验证过的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
 STALE_CURSOR = 6 * 3600
 # 一批太大超出本机 10 分钟额度时，先让它多排队等额度恢复（请求节奏不变，只是这一批慢些），
-# 排队时长每次翻倍，到顶还不够才退一档封顶
-WAIT_START, WAIT_MAX = 300, 1800
+# 排队时长每次翻倍，到顶还不够才退一档封顶；CLI 的 --max-wait 最多 600 秒
+WAIT_START, WAIT_MAX = 300, 600
 # 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；搜完像人一样随手点开几条，偶尔翻一页评论
 JITTER = (0.75, 1.15)
 SIT_OUT = 0.15
@@ -92,6 +92,24 @@ def load_json(path, default):
         return json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return default
+
+
+def load_strict(path, default):
+    """文件不存在就用默认值；存在但读不了或坏了就停下，不能悄悄重置掉暂停、天花板和游标"""
+    if not path.exists():
+        return default
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(value, dict):
+            raise ValueError('顶层不是对象')
+        return value
+    except (OSError, ValueError) as error:
+        marker = RUN_DIR / f'{path.name}.broken'
+        if not marker.exists():  # 每 15 分钟都会撞上，只提醒一次
+            marker.write_text(str(error), encoding='utf-8')
+            notify(f'{path.name} 读不了，定时检索已停下，修好或删掉这个文件后会自动恢复')
+        log('file-error', file=path.name, error=str(error)[:200])
+        raise SystemExit(f'{path} 读不了：{error}')
 
 
 def save_json(path, value):
@@ -182,6 +200,7 @@ def platform_state(state, platform):
     for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'local_top': None, 'max_wait': WAIT_START, 'history': [], 'streak': 0,
                        'failures': 0, 'empty': 0, 'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None}.items():
         info.setdefault(key, value)
+    info['max_wait'] = min(max(int(info['max_wait'] or WAIT_START), WAIT_START), WAIT_MAX)
     return info
 
 
@@ -274,8 +293,10 @@ def enrich(state, platform, records, config):
             if row.get('code'):
                 failed[row['code']] = failed.get(row['code'], 0) + 1
         log(kind, platform=platform, asked=len(chosen), done=sum(1 for row in rows if not row.get('code')), code=error.get('code'), failed=failed)
-        if error.get('code') in RISK | {'AUTH_REQUIRED'}:
-            stop = error
+        # 顶层和逐条都看：哪一条被要求验证都算出事
+        stop = worst([error, *({'code': code} for code in failed)])
+        if stop.get('code') not in RISK | {'AUTH_REQUIRED'}:
+            stop = {}
     for record_id, parts in results.items():
         meta = state['items'].get(record_id)
         if not meta:
@@ -293,6 +314,14 @@ def enrich(state, platform, records, config):
             (folder / '图中文字.md').write_text(f'# 图中文字\n\n{ocr["text"].strip()}\n', encoding='utf-8')
             meta['ocr'] = True
     return results, stop
+
+
+def worst(errors):
+    """几个阶段的错误里挑最要紧的：平台验证 > 掉登录 > 本机额度 > 其他"""
+    def rank(error):
+        code = (error or {}).get('code') or ''
+        return 4 if code in RISK else 3 if code == 'AUTH_REQUIRED' else 2 if code in LOCAL_QUOTA else 1 if code else 0
+    return max(errors, key=rank, default={}) if any(rank(e) for e in errors) else {}
 
 
 def apply_outcome(state, platform, outcome, error, count):
@@ -534,11 +563,18 @@ def search_once(state, config, platform, info, fed, index):
     log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
         got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
         arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before, fed=fed, nth=index + 1)
-    enrich_error = open_some(platform, records) if records and error.get('code') not in RISK else {}
-    if fresh and not enrich_error:
-        _, enrich_error = enrich(state, platform, fresh, config)
-    risk = error if error.get('code') else enrich_error
-    if records and error.get('code') in LOCAL_QUOTA and not enrich_error:
+    save_json(STATE, state)  # 网络结果已经发生，先记账再做后面的
+    stop = error if error.get('code') in RISK | {'AUTH_REQUIRED'} else {}
+    if records and not stop:
+        stop = open_some(platform, records)
+    if fresh and not stop:
+        _, stop = enrich(state, platform, fresh, config)
+    if stop:
+        # 任何一步被要求验证或掉登录：立刻按规则停下，后面不再联网
+        apply_outcome(state, platform, 'error', worst([error, stop]), len(records))
+        return 'stop'
+    risk = error
+    if records and error.get('code') in LOCAL_QUOTA:
         # 拿到了东西，只是这么大一批超出本机 10 分钟额度（B 站每条还要查详情和字幕）；不是平台的问题，不暂停
         info['streak'] = 0
         if wait < WAIT_MAX:
@@ -733,13 +769,15 @@ def main():
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     if not CONFIG.exists():
         save_json(CONFIG, DEFAULT_CONFIG)
-    config = load_json(CONFIG, DEFAULT_CONFIG)
+    config = load_strict(CONFIG, DEFAULT_CONFIG)
     with (RUN_DIR / 'lock').open('w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return  # 上一批还在跑
-        state = load_json(STATE, None) or fresh_state()
+        state = load_strict(STATE, None) or fresh_state()
+        for name in (STATE.name, CONFIG.name):
+            (RUN_DIR / f'{name}.broken').unlink(missing_ok=True)
         if options.command == 'report':
             return write_reports(state, config)
         if options.command == 'tick' and (now() < state['next_run_at'] or in_quiet(config, datetime.now())):
