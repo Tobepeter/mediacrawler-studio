@@ -53,3 +53,13 @@ def test_comments_and_cli_keep_full_details():
     assert paging.wants_cards(runner(listCards=True)) is True
     assert paging.wants_cards(runner(listCards=True, comments=True)) is False
     assert paging.wants_cards(runner()) is False
+
+
+async def test_cli_cards_only_skips_incomplete_rows_instead_of_fetching_detail():
+    rows = [search_row, {'id': 'n3', 'xsec_token': 'T', 'note_card': {}}]
+    for cards_only, details in ((True, 0), (False, 1)):
+        run = runner(listCards=True, cardsOnly=cards_only)
+        run.client = SimpleNamespace(get_note_by_keyword=AsyncMock(return_value={'items': rows, 'has_more': False}))
+        run.emit = lambda kind, **data: None
+        await xhs_paging.collect_search(run, '露营')
+        assert 'xhs:n1' in run.store.items and run.collect_xhs_note.await_count == details

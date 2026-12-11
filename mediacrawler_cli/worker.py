@@ -20,7 +20,7 @@ async def execute(request, emit):
     run_dir = Path(request['run_dir'])
     # 节流策略和动作预算在最前面配好：transcribe/ocr --input 走下载快路径，不经过 crawler.setup
     from desktop.pacing import configure_cli
-    configure_cli(request.get('max_wait'), bool(request.get('no_throttle')), request.get('action_budget'), reset_usage=True)
+    configure_cli(request.get('max_wait'), bool(request.get('no_throttle')), request.get('action_budget'), reset_usage=True, deadline=request.get('stop_at'))
 
     async def heartbeat():
         while True:

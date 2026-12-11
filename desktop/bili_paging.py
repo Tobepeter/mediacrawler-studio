@@ -175,7 +175,8 @@ async def collect_search(runner, query, cursor=None, options=None):
         return Page(rows, more_pages(page, response) if rows else None)
 
     async def save(row):
-        if wants_cards(runner) and await save_card(runner, row, row.get('like')):
+        # 命令行 --cards 只要卡片：字段不全就跳过，不改取详情
+        if wants_cards(runner) and (await save_card(runner, row, row.get('like')) or runner.request.get('cardsOnly')):
             return
         await runner.collect_bili_video(row.get('aid'))
 
@@ -215,7 +216,8 @@ async def collect_creator(runner, reference, cursor=None):
 
     async def save(row):
         # 主页列表没有点赞数，详情回来再补
-        if wants_cards(runner) and await save_card(runner, row, None):
+        # 命令行 --cards 只要卡片：字段不全就跳过，不改取详情
+        if wants_cards(runner) and (await save_card(runner, row, None) or runner.request.get('cardsOnly')):
             return
         await runner.collect_bili_video(row.get('aid'))
 

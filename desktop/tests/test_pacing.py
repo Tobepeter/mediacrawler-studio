@@ -74,7 +74,7 @@ def test_big_bucket_waits_only_as_long_as_the_caller_accepts(waits):
 
 
 def test_cli_max_wait_covers_the_big_bucket_before_and_after_start(waits, monkeypatch):
-    monkeypatch.setattr(pacing, 'cli_policy', {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}})
+    monkeypatch.setattr(pacing, 'cli_policy', {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None})
     monkeypatch.setattr(pacing.time, 'time', lambda: 1030)
     for offset in (0, 10, 20):
         reserve('t', 'limited', now=1000 + offset)
@@ -540,3 +540,43 @@ async def test_visit_counts_once_for_inner_requests(waits):
         assert pacing.usage()['total'] == 1
     finally:
         pacing.configure_cli(reset_usage=True)
+
+
+def test_deadline_stops_new_turns_and_turns_queued_past_it(waits, monkeypatch):
+    monkeypatch.setattr(pacing.time, 'time', lambda: 1030)
+    for offset in (0, 10, 20):
+        reserve('t', 'limited', now=1000 + offset)
+    try:
+        # 要排到 1100 才轮到，截止在 1080：不放行、不记动作
+        pacing.configure_cli(500, deadline=1080, reset_usage=True)
+        with pytest.raises(CreatorError) as caught:
+            pacing.take_turn('t', 'limited')
+        assert caught.value.code == 'DEADLINE_REACHED' and pacing.usage()['total'] == 0
+        pacing.configure_cli(500, deadline=1030)
+        with pytest.raises(CreatorError) as caught:
+            pacing.take_turn('t', 'roomy')
+        assert caught.value.code == 'DEADLINE_REACHED'
+    finally:
+        pacing.configure_cli(reset_usage=True)
+
+
+def test_recheck_keeps_corrupt_file_and_refuses(waits):
+    path = state_path('t')
+    path.parent.mkdir(parents=True)
+    path.write_text('{broken')
+    with pytest.raises(CreatorError) as error:
+        pacing.recheck('t')
+    assert error.value.code == 'RATE_COOLDOWN'
+    assert path.with_suffix('.broken.json').read_text() == '{broken' and read_state(path)['blocked_until'] > 0
+
+
+async def test_visit_rechecks_cooldown_after_queueing(waits, monkeypatch):
+    monkeypatch.setattr(pacing, 'take_turn', lambda *args, **kwargs: 5)
+
+    async def sleep(seconds):
+        pacing.start_cooldown('t')
+    monkeypatch.setattr('desktop.pacing.asyncio.sleep', sleep)
+    with pytest.raises(CreatorError) as error:
+        async with pacing.visit('t', 'open'):
+            raise AssertionError('不该进到这里')
+    assert error.value.code == 'RATE_COOLDOWN'

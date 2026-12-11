@@ -239,10 +239,24 @@ def guarded_state(path, platform, now):
     except FileNotFoundError:
         return {}
     except ValueError:
-        pass
+        # 坏文件留着排查，换上一份冷却状态
+        path.replace(path.with_suffix('.broken.json'))
     state = {'blocked_until': now + (PLATFORMS[platform].cooldown or 600)}
     write_state(path, state)
     return state
+
+
+def recheck(platform):
+    """排队结束、同一动作内的后续请求、打开平台页面前再看一眼冷却；状态读不了时不放行"""
+    now = time.time()
+    try:
+        state = guarded_state(state_path(platform), platform, now)
+    except OSError:
+        raise CreatorError('STORAGE_ERROR', '节流状态读写失败，这次不访问') from None
+    check_cooldown(state, now)
+    deadline = cli_policy.get('deadline')
+    if deadline and now >= deadline:
+        raise CreatorError('DEADLINE_REACHED', '到了这次运行的截止时间，不再发起新的访问')
 
 
 def write_state(path, state):
@@ -374,12 +388,13 @@ def record_bypass(platform, group_name, now=None):
 
 
 # 命令行按次设置，桌面端不用：只限制开始前的排队，开始后的翻页间隔是任务自身节奏
-cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}}
+cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None}
 
 
-def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False):
-    """CLI 一次运行的节流策略；budget 是这次最多放行几次访问动作（U），None 不限"""
-    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget)
+def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False, deadline=None):
+    """CLI 一次运行的节流策略；budget 是这次最多放行几次访问动作（U），None 不限；
+    deadline 是截止时刻（Unix 秒），过了就不再放行，排队等到它之后的也不放行"""
+    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget, deadline=deadline)
     if reset_usage:
         cli_policy['used'] = {}
 
@@ -398,9 +413,12 @@ def count_action(group_name):
 
 
 def take_turn(platform, group_name, limit=None, background=False, opening=False):
-    """所有请求拿号的唯一入口，返回需要等待的秒数；放行一次就记一个访问动作，超出预算不放行"""
+    """所有请求拿号的唯一入口，返回需要等待的秒数；放行一次就记一个访问动作，超出预算或截止时间不放行"""
     if cli_policy['budget'] is not None and sum(cli_policy['used'].values()) >= cli_policy['budget']:
         raise CreatorError('BUDGET_EXHAUSTED', '这次分到的访问动作已用完')
+    deadline = cli_policy.get('deadline')
+    if deadline and time.time() >= deadline:
+        raise CreatorError('DEADLINE_REACHED', '到了这次运行的截止时间，不再发起新的访问')
     if cli_policy['bypass']:
         record_bypass(platform, group_name)
         wait = 0
@@ -411,6 +429,9 @@ def take_turn(platform, group_name, limit=None, background=False, opening=False)
     else:
         wait = reserve(platform, group_name, limit=cli_policy['queue_limit'], limit_code='RATE_WAIT_EXCEEDED', opening=opening)
         cli_policy['queued'] = True
+    if deadline and time.time() + wait >= deadline:
+        # 排到的位置在截止之后：名额作废，不发请求
+        raise CreatorError('DEADLINE_REACHED', '排队要等到截止时间之后，这次不再访问')
     count_action(group_name)
     return wait
 
@@ -495,6 +516,8 @@ async def visit(platform, group, report=None, limit=None, background=False, requ
         if wait >= 1:
             report('pacing-wait', key=platform, group=group, seconds=round(wait, 1))
     await asyncio.sleep(wait)
+    if wait and not cli_policy['bypass']:
+        recheck(platform)
     token = current_visit.set(Visit(platform, group, requests))
     try:
         yield
@@ -537,7 +560,7 @@ def paced(original, platform, route=None, report=None, limit=None, background=Fa
             if scope and scope.covers(platform, group):
                 # 同一次动作里其他请求可能刚触发验证
                 if not cli_policy['bypass']:
-                    check_cooldown(read_state(state_path(platform)), time.time())
+                    recheck(platform)
                 scope.left -= 1
                 wait = 0
             else:
@@ -551,7 +574,7 @@ def paced(original, platform, route=None, report=None, limit=None, background=Fa
         if wait and not cli_policy['bypass']:
             # 排队期间别的请求可能刚触发验证，还没发出去的就停住
             try:
-                check_cooldown(read_state(state_path(platform)), time.time())
+                recheck(platform)
             except CreatorError as error:
                 record(error.code, wait)
                 raise
@@ -635,4 +658,4 @@ async def wait_turn(platform, report=None):
         report('pacing-wait', key=platform, group=OTHER, seconds=round(wait, 1))
     await asyncio.sleep(wait)
     if wait and not cli_policy['bypass']:
-        check_cooldown(read_state(state_path(platform)), time.time())
+        recheck(platform)

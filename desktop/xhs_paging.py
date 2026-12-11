@@ -97,7 +97,8 @@ async def collect_search(runner, query, cursor=None, options=None):
     semaphore = asyncio.Semaphore(1)
 
     async def save(row):
-        if wants_cards(runner) and await save_card(runner, row, 'pc_search'):
+        # 命令行 --cards 只要卡片：字段不全就跳过，不改取详情
+        if wants_cards(runner) and (await save_card(runner, row, 'pc_search') or runner.request.get('cardsOnly')):
             return
         await runner.collect_xhs_note(row.get('id'), row.get('xsec_source'), row.get('xsec_token'), semaphore)
 
@@ -176,7 +177,8 @@ async def collect_creator(runner, reference, cursor=None):
     semaphore = asyncio.Semaphore(1)
 
     async def save(row):
-        if wants_cards(runner) and await save_card(runner, row, 'pc_user'):
+        # 命令行 --cards 只要卡片：字段不全就跳过，不改取详情
+        if wants_cards(runner) and (await save_card(runner, row, 'pc_user') or runner.request.get('cardsOnly')):
             return
         await runner.collect_xhs_note(row.get('note_id'), row.get('xsec_source') or 'pc_user', row.get('xsec_token'), semaphore)
 

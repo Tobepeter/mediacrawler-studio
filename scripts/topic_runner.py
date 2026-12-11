@@ -2,15 +2,16 @@
 
 只用标准库，调用打包版 mediacrawler CLI；所有平台请求仍由 CLI 内的 pacing 节流
 - 题目在 <根目录>/题目.json，自己编辑；物料按 题目/平台/作品 归档，每个题目有索引，根目录有汇总
-- 节奏：每个平台一个速度档（每批取几条），干净跑两批升一档；被要求验证立刻停这个平台，
-  每批条数减半，记下天花板（之后最多升到前一档）和出事前 24 小时的总量（之后 24 小时最多取它的八成）；
-  一天内再出事说明平台还在盯着，不再压低上限，直接停到第二天；批与批之间、命令与命令之间的间隔有长有短
-- 每批每个平台是一次“刷手机”：可能先刷首页推荐，搜一到几个词，搜完随手点开几条看一会儿，可能最后再刷会儿首页
-- 前 8 批每 30 到 60 分钟一批，方便观察；之后每 1.5 到 4 小时一批，深夜休息
+- 每个平台各排各的时间，到点来一轮“刷手机”：可能先刷会儿首页推荐，搜一到几个词，
+  每页只看卡片，按和题目的相关程度挑几条点开、看一会儿，偶尔翻一页评论，最后把相关的转文字、识别图中文字
+- 一轮能用多少次访问动作（U，经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1）由“每轮预算”决定：
+  连续两个正常活跃的日子都有收获、有一轮把预算用完还有词没搜完，就加 8；被要求验证就减半并停几个小时，
+  24 小时内再被要求就停一天；另有单轮和 24 小时的硬上限，不会无限放大
+- 翻页位置只在同一轮里有效，下一轮从第一页重搜，按新增收益决定翻不翻下一页
 
 用法：
-  python scripts/topic_runner.py tick                 定时任务调用，没到时间就直接退出
-  python scripts/topic_runner.py now [--platform dy]  立刻跑一批，不看时间
+  python scripts/topic_runner.py tick                 定时任务调用，哪个平台到点了就跑哪个
+  python scripts/topic_runner.py now [--platform dy]  立刻跑一轮，不看时间，但仍遵守暂停、静默时段和上限
   python scripts/topic_runner.py report               只重写汇总
   python scripts/topic_runner.py install / uninstall  挂上或摘掉 launchd 定时任务（每 15 分钟检查一次）
 """
@@ -19,12 +20,15 @@ import fcntl
 import json
 import math
 import os
+import plistlib
 import random
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -39,41 +43,50 @@ REPO = Path(__file__).resolve().parents[1]
 LABEL = 'com.tobe.mediacrawler-topics'
 PLIST = Path.home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
 
+# 策略版本：日志按它分开统计，旧策略的记录不和新的混在一起
+POLICY = 2
 NAMES = {'dy': '抖音', 'xhs': '小红书', 'bili': 'B 站'}
-# 每批每个平台取几条；第 1 档远低于 10 分钟额度
-LEVELS = [5, 8, 12, 16, 20, 25, 32, 40, 50]
-EARLY_BATCHES = 8
-RISK = {'SEARCH_VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'VERIFICATION_REQUIRED'}
-LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
 DAY = 86400
-# 出事后 24 小时总量最多取出事前的几成；连续几天没再出事就放宽一档天花板、总量上限加两成五
-DAILY_CAP_RATIO = 0.8
-RELAX_DAYS = 3
-# 猜想：接着几小时前的旧搜索往后翻页不像真人（抖音三次出事都是这样）；
-# 在被要求验证过的平台上做对照：游标放了这么久以后，轮流“接着翻”和“重新从第一页搜”，看哪边出事多
-STALE_CURSOR = 6 * 3600
-# 一批太大超出本机 10 分钟额度时，先让它多排队等额度恢复（请求节奏不变，只是这一批慢些），
-# 排队时长每次翻倍，到顶还不够才退一档封顶；CLI 的 --max-wait 最多 600 秒
-WAIT_START, WAIT_MAX = 300, 600
-# 不像机器的几处随机：每批条数上下浮动；每个平台偶尔歇一批；搜完像人一样随手点开几条，偶尔翻一页评论
-JITTER = (0.75, 1.15)
-SIT_OUT = 0.15
-OPEN_COUNTS = ([0, 1, 2, 3], [2, 4, 3, 1])  # 搜完点开几条和对应权重
+RISK = {'SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED'}  # 平台新要求验证，算一次出事
+COOLDOWN = {'RATE_COOLDOWN'}  # 本机还在上次出事的冷却里，不算新出事
+LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
+AUTH = 'AUTH_REQUIRED'
+ENDED = {'BUDGET_EXHAUSTED', 'DEADLINE_REACHED'}  # 预算或时间到了，正常收尾
+# 逐条结果里这些只是这一条没成，不影响这一轮
+SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'audio_unavailable', 'unsupported', 'no_text', 'no_images', 'video'}
+
+# 每轮预算（U）：起点、下限、单轮硬上限、每次加多少、24 小时硬上限
+BUDGET_START = {'dy': 24, 'xhs': 24, 'bili': 64}
+BUDGET_MIN, BUDGET_MAX, BUDGET_STEP, DAY_MAX = 8, 128, 8, 512
+SESSION_SECONDS = 20 * 60  # 一轮最多 20 分钟，到点 CLI 也不再发起新访问
+# 刷首页：开头刷的概率、中途再刷的概率、一轮最多占预算的比例和最多几页
+FEED_FIRST, FEED_AGAIN, FEED_SHARE, FEED_PAGES = 0.5, 0.15, 0.25, [1, 1, 2]
+# 每页点开几条（候选够的话）和权重；点开后看多久；三成概率再翻一页评论
+OPEN_PER_PAGE = ([0, 1, 2, 3], [3, 4, 2, 1])
+WATCH_MEDIAN, WATCH_MAX = 40, 300
 READ_COMMENTS = 0.3
-# 先刷会儿首页再搜的概率（也是对照：刷没刷都记下来），搜完再刷一会儿的概率；刷几页、点开几条
-FEED_FIRST, FEED_LAST = 0.6, 0.3
-FEED_PAGES = [1, 1, 2, 2, 3]
-FEED_OPENS = ([0, 1, 2], [3, 4, 2])
-WATCH_MEDIAN, WATCH_MAX = 40, 300  # 点开后看多久（秒）
+# 一个词一轮最多翻 3 页；新增相关的攒够 10 条，或连续两页新增相关不到两成，就不翻了
+PAGES_PER_KEYWORD, ENOUGH_NEW, LOW_YIELD = 3, 10, 0.2
+# 相关程度：先要命中核心词；达到 RELEVANT 才收进题目、算收益，达到 OPEN 才考虑点开
+RELEVANT, OPEN = 4, 6
+GENERIC = {'推荐', '攻略', '新手', '清单', '教程', '分享', '合集', '必看', '怎么', '什么', '一个', '最新', '大全'}
+# CLI 的 --max-wait 最多 600 秒
+WAIT_START, WAIT_MAX = 300, 600
+EARLY_SESSIONS = 8
+# 整理：每轮每类最多几条；给整理留的预算；失败后多久再试，一共试三次
+PROCESS_PER_SESSION, PROCESS_RESERVE = 6, 4
+RETRY_DELAYS, MAX_TRIES = [1800, 7200], 3
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
-    # 这几个小时内不开新批次，像人一样休息；不想休息就改成 []
+    # 这几个小时内不开新动作，像人一样休息；不想休息就改成 []
     'quiet_hours': [2, 7],
-    # 每批每个平台最多给几条没有平台字幕的视频做语音转写，转写吃 CPU
+    # 每轮每个平台最多给几条没有平台字幕的视频做语音转写，转写吃 CPU
     'transcribe_without_subtitles': 2,
+    # core_terms：必须命中其一才算相关（不写就取每个关键词的第一个词）；exclude_terms：命中就不要
     'topics': [
-        {'name': '大理旅行', 'keywords': ['大理 12月 攻略', '大理 住宿 推荐', '洱海 骑行 路线'], 'platforms': ['dy', 'xhs', 'bili']},
+        {'name': '大理旅行', 'keywords': ['大理 12月 攻略', '大理 住宿 推荐', '洱海 骑行 路线'], 'platforms': ['dy', 'xhs', 'bili'],
+         'exclude_terms': ['大理石']},
         {'name': '露营入门', 'keywords': ['露营 新手 装备清单', '冬季露营 保暖'], 'platforms': ['dy', 'xhs', 'bili']},
     ],
 }
@@ -87,15 +100,18 @@ def stamp(seconds=None):
     return datetime.fromtimestamp(seconds or now()).strftime('%m-%d %H:%M')
 
 
-def load_json(path, default):
-    try:
-        return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return default
+def broken(path, error):
+    """状态或题目文件读不了、不合法：停下等人处理，不能悄悄重置掉暂停、预算和出事记录"""
+    marker = RUN_DIR / f'{path.name}.broken'
+    if not marker.exists():  # 每 15 分钟都会撞上，只提醒一次
+        marker.write_text(str(error), encoding='utf-8')
+        notify(f'{path.name} 读不了，定时检索已停下，修好或删掉这个文件后会自动恢复')
+    log('file-error', file=path.name, error=str(error)[:200])
+    raise SystemExit(f'{path} 读不了：{error}')
 
 
 def load_strict(path, default):
-    """文件不存在就用默认值；存在但读不了或坏了就停下，不能悄悄重置掉暂停、天花板和游标"""
+    """文件不存在就用默认值；存在但读不了或坏了就停下"""
     if not path.exists():
         return default
     try:
@@ -104,12 +120,7 @@ def load_strict(path, default):
             raise ValueError('顶层不是对象')
         return value
     except (OSError, ValueError) as error:
-        marker = RUN_DIR / f'{path.name}.broken'
-        if not marker.exists():  # 每 15 分钟都会撞上，只提醒一次
-            marker.write_text(str(error), encoding='utf-8')
-            notify(f'{path.name} 读不了，定时检索已停下，修好或删掉这个文件后会自动恢复')
-        log('file-error', file=path.name, error=str(error)[:200])
-        raise SystemExit(f'{path} 读不了：{error}')
+        broken(path, error)
 
 
 def save_json(path, value):
@@ -122,13 +133,19 @@ def save_json(path, value):
 def log(event, **detail):
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     with LOG.open('a', encoding='utf-8') as stream:
-        stream.write(json.dumps({'time': datetime.now().isoformat(timespec='seconds'), 'event': event, **detail}, ensure_ascii=False) + '\n')
+        stream.write(json.dumps({'time': datetime.now().isoformat(timespec='seconds'), 'event': event, 'policy': POLICY, **detail}, ensure_ascii=False) + '\n')
 
 
 def notify(message):
-    # 登录掉了、被要求验证这类要人处理的事，弹一条系统通知
-    script = f'display notification {json.dumps(message, ensure_ascii=False)} with title "MediaCrawler 检索"'
-    subprocess.run(['osascript', '-e', script], capture_output=True)
+    """登录掉了、被要求验证这类要人处理的事，弹一条系统通知；通知失败只记一笔，不影响暂停和记账"""
+    try:
+        script = f'display notification {json.dumps(message, ensure_ascii=False)} with title "MediaCrawler 检索"'
+        subprocess.run(['osascript', '-e', script], capture_output=True, timeout=30)
+    except Exception as error:
+        try:
+            log('notify-error', error=f'{type(error).__name__}: {error}'[:200])
+        except OSError:
+            pass
 
 
 def cli_command():
@@ -140,7 +157,7 @@ def cli_command():
     return [str(REPO / '.venv' / 'bin' / 'mediacrawler')]
 
 
-# 最近一次 CLI 调用的 run-summary（run_id、实际放行的访问动作数）；没报上来就是 None，按用量未知处理
+# 最近一次 CLI 调用的 run-summary（run_id、实际放行的访问动作数）
 LAST_SUMMARY = {}
 
 
@@ -173,6 +190,14 @@ def run_cli(args, timeout):
     return result.returncode, result.stdout, error
 
 
+def reported_usage():
+    """run-summary 里的实际用量；没报、报得不完整或不是非负整数就返回 None，按用量未知处理"""
+    total = (LAST_SUMMARY.get('usage') or {}).get('total')
+    if LAST_SUMMARY.get('usage_complete') is not True or isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        return None
+    return total
+
+
 def parse_lines(text):
     rows = []
     for line in text.splitlines():
@@ -187,8 +212,23 @@ def parse_lines(text):
     return rows
 
 
+def parse_page(text):
+    """search/feed/comments --format json 的输出：(条目, 下一页游标, 还有没有)"""
+    try:
+        payload = json.loads(text) if text.strip() else {}
+    except ValueError:
+        payload = {}
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)], None, False
+    if not isinstance(payload, dict):
+        return [], None, False
+    page = payload.get('page') or {}
+    rows = [row for row in payload.get('items') or [] if isinstance(row, dict) and row.get('id')]
+    return rows, page.get('next_cursor'), page.get('has_more') is True
+
+
 def pause(short=False):
-    """命令之间像人一样停一下：多数几十秒，偶尔停好几分钟"""
+    """动作之间像人一样停一下：多数几十秒，偶尔停好几分钟"""
     if os.environ.get('TOPIC_FAST'):
         return
     seconds = random.lognormvariate(math.log(25 if short else 45), 0.6)
@@ -197,411 +237,21 @@ def pause(short=False):
     time.sleep(min(seconds, 600))
 
 
-def safe_name(text, limit=28):
-    text = re.sub(r'[\\/:*?"<>|\n\r\t#]+', ' ', text or '').strip()
-    return (text[:limit].strip() or '无标题')
-
-
-def fresh_state():
-    return {'batches': 0, 'next_run_at': 0, 'platforms': {}, 'cursors': {}, 'rotation': {}, 'items': {}, 'incidents': []}
-
-
-def platform_state(state, platform):
-    info = state['platforms'].setdefault(platform, {})
-    for key, value in {'level': 0, 'ceiling': None, 'ceiling_at': None, 'daily_cap': None, 'local_top': None, 'max_wait': WAIT_START, 'history': [], 'streak': 0,
-                       'failures': 0, 'empty': 0, 'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None}.items():
-        info.setdefault(key, value)
-    info['max_wait'] = min(max(int(info['max_wait'] or WAIT_START), WAIT_START), WAIT_MAX)
-    return info
-
-
-def volume(info):
-    """近 24 小时这个平台搜到的条数；顺手丢掉更早的记录"""
-    info['history'] = [entry for entry in info['history'] if now() - entry[0] < DAY]
-    return sum(count for _, count in info['history'])
-
-
-def halve(level):
-    # 出事后每批条数减半（取不超过一半的最高档），比固定退两档更跟着出事时的量走
-    target = LEVELS[level] / 2
-    return max([index for index, size in enumerate(LEVELS) if size <= target], default=0)
-
-
-def topics_for(config, platform):
-    return [topic for topic in config.get('topics', []) if platform in topic.get('platforms', config.get('platforms', []))]
-
-
-def pick_query(state, config, platform):
-    """随手挑一个题目和关键词，不按固定顺序，尽量不和上次一样；翻到底的跳过，全翻完就从头再来"""
-    topics = topics_for(config, platform)
-    if not topics:
-        return None
-    options = [(topic, keyword, f'{platform}|{topic["name"]}|{keyword}')
-               for topic in topics for keyword in (topic.get('keywords') or [topic['name']])]
-    open_options = [option for option in options if state['cursors'].get(option[2]) != 'end']
-    if not open_options:
-        for option in options:
-            state['cursors'].pop(option[2], None)
-        open_options = options
-    last = state['rotation'].get(platform)
-    topic, keyword, key = random.choice([option for option in open_options if option[2] != last] or open_options)
-    state['rotation'][platform] = key
-    return topic, keyword, state['cursors'].get(key)
-
-
-def item_folder(topic, record):
-    published = (record.get('publishedAt') or '')[:10] or datetime.now().strftime('%Y-%m-%d')
-    short = record['id'].split(':')[-1][-8:]
-    return ROOT / safe_name(topic['name'], 40) / NAMES[record['platform']] / f'{published} {safe_name(record.get("title"))} {short}'
-
-
-def write_item(folder, topic, keyword, record):
-    folder.mkdir(parents=True, exist_ok=True)
-    save_json(folder / 'item.json', record)
-    stats = record.get('statistics') or {}
-    lines = [f'# {record.get("title") or "无标题"}', '',
-             f'- 平台：{NAMES.get(record["platform"], record["platform"])} · {record.get("contentType") or ""}',
-             f'- 作者：{record.get("author") or "未知"}',
-             f'- 发布：{(record.get("publishedAt") or "未知")[:16].replace("T", " ")}',
-             f'- 点赞：{stats.get("likes", record.get("likes", "未知"))}',
-             f'- 链接：{record.get("url") or ""}',
-             f'- 来自：{topic["name"]} / {keyword}', '', '## 正文', '', (record.get('text') or '（没有正文）').strip(), '']
-    (folder / '正文.md').write_text('\n'.join(lines), encoding='utf-8')
-
-
-def clock(seconds):
-    seconds = int(seconds or 0)
-    return f'{seconds // 60:02d}:{seconds % 60:02d}'
-
-
-def enrich(state, platform, records, config):
-    """视频转文字（有平台字幕直接用，没有的每批只转几条）、图文帖识别图中文字"""
-    videos = [r for r in records if r.get('contentType') == 'video']
-    with_subtitles = [r for r in videos if (r.get('subtitles') or {}).get('status') == 'available']
-    without = [r for r in videos if r not in with_subtitles][: int(config.get('transcribe_without_subtitles', 2))]
-    # 和 ocr --auto 同一条规则：图多、正文短才识别，正文长的不白起一次进程
-    galleries = [r for r in records if r.get('contentType') != 'video' and len(r.get('images') or []) >= 2
-                 and len((r.get('text') or '').strip()) < 100]
-    results, stop = {}, {}
-    for kind, chosen, extra in (('transcribe', with_subtitles + without, []), ('ocr', galleries, ['--auto'])):
-        if stop:
-            break
-        if not chosen:
-            continue
-        pause(short=True)
-        with tempfile.NamedTemporaryFile('w', suffix='.json', dir=RUN_DIR, delete=False, encoding='utf-8') as stream:
-            json.dump({'items': chosen}, stream, ensure_ascii=False)
-            source = stream.name
-        try:
-            code, stdout, error = run_cli([kind, '--input', source, *extra, '--non-interactive', '--max-wait', '300'], 1800)
-        finally:
-            os.unlink(source)
-        rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id')]
-        for row in rows:
-            results.setdefault(row['id'], {})[kind] = row
-        failed = {}
-        for row in rows:
-            if row.get('code'):
-                failed[row['code']] = failed.get(row['code'], 0) + 1
-        log(kind, platform=platform, asked=len(chosen), done=sum(1 for row in rows if not row.get('code')), code=error.get('code'), failed=failed)
-        # 顶层和逐条都看：哪一条被要求验证都算出事
-        stop = worst([error, *({'code': code} for code in failed)])
-        if stop.get('code') not in RISK | {'AUTH_REQUIRED'}:
-            stop = {}
-    for record_id, parts in results.items():
-        meta = state['items'].get(record_id)
-        if not meta:
-            continue
-        folder = Path(meta['folder'])
-        transcript = (parts.get('transcribe') or {}).get('transcript')
-        if transcript and transcript.get('text'):
-            segments = transcript.get('segments') or []
-            body = '\n'.join(f'[{clock(s.get("start"))}] {s.get("text", "").strip()}' for s in segments) or transcript['text']
-            source = '平台字幕' if transcript.get('source') == 'subtitle' else '语音转写'
-            (folder / '文字稿.md').write_text(f'# 文字稿（{source}）\n\n{body}\n', encoding='utf-8')
-            meta['transcript'] = True
-        ocr = (parts.get('ocr') or {}).get('ocr')
-        if ocr and ocr.get('text'):
-            (folder / '图中文字.md').write_text(f'# 图中文字\n\n{ocr["text"].strip()}\n', encoding='utf-8')
-            meta['ocr'] = True
-    return results, stop
-
-
-def worst(errors):
-    """几个阶段的错误里挑最要紧的：平台验证 > 掉登录 > 本机额度 > 其他"""
-    def rank(error):
-        code = (error or {}).get('code') or ''
-        return 4 if code in RISK else 3 if code == 'AUTH_REQUIRED' else 2 if code in LOCAL_QUOTA else 1 if code else 0
-    return max(errors, key=rank, default={}) if any(rank(e) for e in errors) else {}
-
-
-def apply_outcome(state, platform, outcome, error, count):
-    """档位：干净两批升一档；被要求验证减半并记天花板和 24 小时总量；连续空结果退一档；其他失败按次数加长暂停"""
-    info = platform_state(state, platform)
-    code = error.get('code') or ''
-    retry_after = int(error.get('retry_after') or 0)
-    info['last_run'] = now()
-    if outcome == 'ok':
-        info['failures'] = info['empty'] = 0
-        info['auth_lost'] = False
-        info['streak'] += 1
-        top = len(LEVELS) - 1 if info['ceiling'] is None else info['ceiling'] - 1
-        if info['local_top'] is not None:
-            top = min(top, info['local_top'])
-        if info['streak'] >= 2 and info['level'] < top:
-            info['level'] += 1
-            info['streak'] = 0
-            log('level-up', platform=platform, level=info['level'] + 1)
-        return
-    info['streak'] = 0
-    if code in RISK:
-        failed_at = info['level']
-        recent = [i for i in state['incidents'] if i['platform'] == platform and i['code'] in RISK and now() - i['time'] < DAY]
-        state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': failed_at + 1, 'volume': volume(info)})
-        info['ceiling_at'] = now()
-        if recent:
-            # 一天内再出事：平台还在盯着这个号，这时撞上不代表量大，不拿它压低上限；今天不再跑，明早从最低档来
-            info['level'] = 0
-            tomorrow = (datetime.now() + timedelta(days=1)).replace(hour=9, minute=0, second=0)
-            info['paused_until'] = max(tomorrow.timestamp() + random.uniform(0, 3600), now() + retry_after)
-            info['pause_reason'] = '一天内第二次要求验证，明早再跑'
-        else:
-            info['level'] = halve(failed_at)
-            info['ceiling'] = failed_at if info['ceiling'] is None else min(info['ceiling'], failed_at)
-            # 可能是这一批太大，也可能是一天累计太多，两个上限都记
-            cap = max(int(volume(info) * DAILY_CAP_RATIO), LEVELS[0] * 2)
-            info['daily_cap'] = cap if info['daily_cap'] is None else min(info['daily_cap'], cap)
-            # 刚出事那几个小时平台更敏感，歇久一点
-            info['paused_until'] = now() + max(retry_after, random.uniform(2, 3) * 3600)
-            info['pause_reason'] = '平台要求验证'
-        notify(f'{NAMES[platform]}要求验证，降到第 {info["level"] + 1} 档，暂停到 {stamp(info["paused_until"])}')
-    elif code == 'AUTH_REQUIRED':
-        info['paused_until'] = now() + 6 * 3600
-        # 同一次掉线只提醒和记录一次，重新登上跑通后才会再提醒
-        if not info.get('auth_lost'):
-            info['auth_lost'] = True
-            state['incidents'].append({'time': now(), 'platform': platform, 'code': code, 'level': info['level'] + 1})
-            notify(f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码')
-        info['pause_reason'] = '登录失效，要重新扫码'
-    elif code in LOCAL_QUOTA:
-        info['paused_until'] = now() + max(retry_after, 600)
-        info['pause_reason'] = '本地额度用满'
-    elif code == 'PROFILE_BUSY':
-        info['pause_reason'] = '登录档案被占用，下批再试'
-    elif outcome == 'empty':
-        info['empty'] += 1
-        # 连着搜不出东西，可能是平台在悄悄限流
-        if info['empty'] >= 2:
-            info['level'] = max(0, info['level'] - 1)
-            info['empty'] = 0
-            log('level-down', platform=platform, level=info['level'] + 1, reason='连续空结果')
-    else:
-        info['failures'] += 1
-        minutes = min(30 * 2 ** (info['failures'] - 1), 8 * 60)
-        info['paused_until'] = now() + minutes * 60
-        info['pause_reason'] = f'失败 {info["failures"]} 次（{code or "未知"}），暂停 {minutes} 分钟'
-    if code not in RISK:
-        log('setback', platform=platform, code=code, outcome=outcome)
-
-
-def relax_ceiling(info):
-    # 连续三天没再出事，允许再试一次天花板那一档，24 小时总量也放宽一些
-    if info['ceiling'] is not None and info['ceiling_at'] and now() - info['ceiling_at'] > RELAX_DAYS * DAY:
-        info['ceiling'] = min(info['ceiling'] + 1, len(LEVELS))
-        if info['daily_cap']:
-            info['daily_cap'] = int(info['daily_cap'] * 1.25)
-        info['ceiling_at'] = now()
-
-
-def grow_cap(info):
-    # 24 小时上限是从出事推出来的猜测，不一定是平台的线：出事后满一天没再出事、量又顶到了上限，就加两成试探，每天最多一次
-    cap = info['daily_cap']
-    if not cap or not info['ceiling_at'] or now() - info['ceiling_at'] < DAY or now() - info.get('cap_raised_at', 0) < DAY:
-        return
-    if volume(info) >= cap - LEVELS[0]:
-        info['daily_cap'] = int(cap * 1.2)
-        info['cap_raised_at'] = now()
-        log('cap-up', daily_cap=info['daily_cap'])
-
-
 def watch():
-    """点开后像人一样看一会儿：多数几十秒，偶尔看好几分钟"""
+    """点开后停一会儿再做下一件事：多数几十秒，偶尔好几分钟；只是间隔，平台那边看不到“播放”"""
     if os.environ.get('TOPIC_FAST'):
         return
     time.sleep(min(random.lognormvariate(math.log(WATCH_MEDIAN), 0.8), WATCH_MAX))
 
 
-def open_some(platform, records, counts=None):
-    """随手点开几条看看，偶尔翻一页评论；点几条、点哪条、看多久都随机。平台要求验证或掉登录时返回错误"""
-    choices, weights = counts or OPEN_COUNTS
-    picks = random.sample(records, min(random.choices(choices, weights)[0], len(records)))
-    for record in picks:
-        if not record.get('url'):
-            continue
-        pause(short=True)
-        steps = [['collect', '--platform', platform, '--url', record['url'], '--format', 'json']]
-        if random.random() < READ_COMMENTS:
-            steps.append(['comments', '--platform', platform, '--source', record['url']])
-        for index, step in enumerate(steps):
-            if index:
-                pause(short=True)
-            started = now()
-            _, _, error = run_cli(step + ['--non-interactive', '--max-wait', '300', '--timeout', '600'], 600)
-            log('browse', platform=platform, action=step[0], seconds=round(now() - started), code=error.get('code'))
-            if error.get('code') in RISK | {'AUTH_REQUIRED'}:
-                return error
-            if step[0] == 'collect':
-                watch()
-    return {}
+def safe_name(text, limit=28):
+    text = re.sub(r'[\\/:*?"<>|\n\r\t#]+', ' ', text or '').strip()
+    return (text[:limit].strip() or '无标题')
 
 
-def scroll_feed(platform):
-    """刷 1 到 3 页首页推荐，顺手点开其中几条；推荐的内容不存，只是像人一样逛"""
-    cursor, cards = None, []
-    for index in range(random.choice(FEED_PAGES)):
-        if index:
-            pause(short=True)
-        args = ['feed', '--platform', platform, '--format', 'json', '--non-interactive', '--max-wait', '300', '--timeout', '600']
-        _, stdout, error = run_cli(args + (['--cursor', cursor] if cursor else []), 600)
-        log('feed', platform=platform, page=index + 1, code=error.get('code'))
-        if error.get('code') in RISK | {'AUTH_REQUIRED'}:
-            return error
-        try:
-            payload = json.loads(stdout) if stdout.strip() else {}
-        except ValueError:
-            payload = {}
-        if error.get('code') or not isinstance(payload, dict):
-            break  # 旧版 CLI 没有 feed、或者别的小毛病：这次不逛了，不算出事
-        cards += [card for card in payload.get('items', []) if isinstance(card, dict)]
-        cursor = (payload.get('page') or {}).get('next_cursor')
-        if not cursor:
-            break
-    return open_some(platform, cards, FEED_OPENS) if cards else {}
-
-
-def run_platform(state, config, platform):
-    """一个平台的一次“刷手机”：可能先刷会儿首页，搜一到几个词，每次搜完点开几条看看，可能最后再刷会儿首页
-    档位决定每次搜几条、最多搜几个词；整轮都干净才算一次干净"""
-    info = platform_state(state, platform)
-    if now() < info['paused_until']:
-        log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
-        return
-    relax_ceiling(info)
-    grow_cap(info)
-    fed = random.random() < FEED_FIRST
-    if fed:
-        error = scroll_feed(platform)
-        if error:
-            return apply_outcome(state, platform, 'error', error, 0)
-        pause(short=True)
-    results = []
-    for index in range(random.randint(1, 1 + info['level'] // 3)):
-        if index:
-            pause()
-        result = search_once(state, config, platform, info, fed, index)
-        if result == 'stop':
-            return
-        if result == 'skip':
-            break
-        results.append(result)
-    if results and random.random() < FEED_LAST:
-        pause(short=True)
-        error = scroll_feed(platform)
-        if error:
-            return apply_outcome(state, platform, 'error', error, 0)
-    if results and all(result == 'ok' for result in results):
-        apply_outcome(state, platform, 'ok', {}, 0)
-    elif results:
-        # 拿到了一部分，不升档也不降档
-        info['streak'] = 0
-
-
-def search_once(state, config, platform, info, fed, index):
-    """搜一次并点开几条；返回 ok、partial（拿到一部分）、skip（量用完）或 stop（出事，已按规则处理）"""
-    limit = max(3, round(LEVELS[info['level']] * random.uniform(*JITTER)))
-    if info['daily_cap']:
-        left = info['daily_cap'] - volume(info)
-        if left < LEVELS[0]:
-            # 量用完不算失败，不动档位，等旧记录滑出 24 小时
-            log('skip', platform=platform, reason='近 24 小时的量已到上限', cap=info['daily_cap'])
-            return 'skip'
-        limit = min(limit, left)
-    picked = pick_query(state, config, platform)
-    if not picked:
-        return 'skip'
-    topic, keyword, cursor = picked
-    risky = any(i['platform'] == platform and i['code'] in RISK for i in state['incidents'])
-    key = f'{platform}|{topic["name"]}|{keyword}'
-    cursor_at = state.setdefault('cursor_at', {})
-    age = now() - cursor_at.get(key, 0) if cursor else None
-    arm = 'resume' if cursor else 'fresh'
-    if cursor and age > STALE_CURSOR and risky:
-        # 掷硬币分组，不固定轮流
-        arm = 'restart' if random.random() < 0.5 else 'resume'
-        if arm == 'restart':
-            cursor = None
-    before = volume(info)
-    wait = info['max_wait']
-    args = ['search', '--platform', platform, '--limit', str(limit), '--format', 'json', '--non-interactive',
-            '--max-wait', str(wait), '--timeout', str(wait + 1200)]
-    args += ['--cursor', cursor] if cursor else ['--query', keyword]
-    started = now()
-    code, stdout, error = run_cli(args, wait + 1200)
-    payload = {}
-    try:
-        payload = json.loads(stdout) if stdout.strip() else {}
-    except ValueError:
-        pass
-    records = [r for r in payload.get('items', []) if isinstance(r, dict) and r.get('id')] if isinstance(payload, dict) else []
-    page = payload.get('page') or {} if isinstance(payload, dict) else {}
-    if page.get('next_cursor'):
-        state['cursors'][key] = page['next_cursor']
-        cursor_at[key] = now()
-    elif page.get('has_more') is False:
-        state['cursors'][key] = 'end'
-        cursor_at.pop(key, None)
-    fresh = [r for r in records if r['id'] not in state['items']]
-    for record in fresh:
-        folder = item_folder(topic, record)
-        write_item(folder, topic, keyword, record)
-        state['items'][record['id']] = {
-            'topic': topic['name'], 'platform': platform, 'title': record.get('title') or '', 'author': record.get('author') or '',
-            'url': record.get('url') or '', 'folder': str(folder), 'collected_at': now(), 'type': record.get('contentType') or '',
-        }
-    info['collected'] += len(fresh)
-    if records:
-        info['history'].append([now(), len(records)])
-    log('search', platform=platform, topic=topic['name'], keyword=keyword, level=info['level'] + 1, asked=limit,
-        got=len(records), new=len(fresh), seconds=round(now() - started), code=error.get('code'),
-        arm=arm, cursor_age_h=None if age is None else round(age / 3600, 1), vol24h=before, fed=fed, nth=index + 1)
-    save_json(STATE, state)  # 网络结果已经发生，先记账再做后面的
-    stop = error if error.get('code') in RISK | {'AUTH_REQUIRED'} else {}
-    if records and not stop:
-        stop = open_some(platform, records)
-    if fresh and not stop:
-        _, stop = enrich(state, platform, fresh, config)
-    if stop:
-        # 任何一步被要求验证或掉登录：立刻按规则停下，后面不再联网
-        apply_outcome(state, platform, 'error', worst([error, stop]), len(records))
-        return 'stop'
-    risk = error
-    if records and error.get('code') in LOCAL_QUOTA:
-        # 拿到了东西，只是这么大一批超出本机 10 分钟额度（B 站每条还要查详情和字幕）；不是平台的问题，不暂停
-        info['streak'] = 0
-        if wait < WAIT_MAX:
-            info['max_wait'] = min(wait * 2, WAIT_MAX)
-            log('wait-up', platform=platform, max_wait=info['max_wait'])
-        else:
-            info['local_top'] = info['level'] = max(0, info['level'] - 1)
-            log('level-down', platform=platform, level=info['level'] + 1, reason='排队到顶也等不够本机额度')
-        return 'partial'
-    if risk.get('code') and not (records and risk.get('code') == 'PARTIAL_RESULT'):
-        apply_outcome(state, platform, 'error', risk, len(records))
-        return 'stop'
-    if not records:
-        apply_outcome(state, platform, 'empty', {}, 0)
-        return 'stop'
-    return 'partial' if error.get('code') == 'PARTIAL_RESULT' else 'ok'
+def clock(seconds):
+    seconds = int(seconds or 0)
+    return f'{seconds // 60:02d}:{seconds % 60:02d}'
 
 
 def in_quiet(config, moment):
@@ -613,8 +263,705 @@ def in_quiet(config, moment):
     return start <= hour < end if start < end else hour >= start or hour < end
 
 
-def schedule_next(state, config):
-    if state['batches'] < EARLY_BATCHES:
+def quiet_starts(config, moment):
+    """下一次进入静默时段的时刻（Unix 秒）；没有静默时段返回 None"""
+    quiet = config.get('quiet_hours') or []
+    if len(quiet) != 2:
+        return None
+    start = moment.replace(hour=quiet[0], minute=0, second=0, microsecond=0)
+    if start <= moment:
+        start += timedelta(days=1)
+    return start.timestamp()
+
+
+# ---------- 状态 ----------
+
+def finite(value, name, low=None):
+    """状态里的数字：布尔、非有限数、负数（有下限时）都不认，宁可停下也不能绕过暂停或上限"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (low is not None and value < low):
+        raise ValueError(f'{name} 不是合法数字：{value!r}')
+    return value
+
+
+def validate_config(config):
+    quiet = config.get('quiet_hours', [])
+    if quiet != [] and not (isinstance(quiet, list) and len(quiet) == 2 and all(isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 23 for h in quiet)):
+        raise ValueError(f'quiet_hours 要么是 []，要么是两个 0 到 23 的整数：{quiet!r}')
+    if not isinstance(config.get('topics', []), list) or not isinstance(config.get('platforms', []), list):
+        raise ValueError('topics 和 platforms 要是列表')
+    for topic in config.get('topics', []):
+        if not isinstance(topic, dict) or not isinstance(topic.get('name'), str) or not topic['name'].strip():
+            raise ValueError(f'题目缺名字：{topic!r}')
+    return config
+
+
+def validate_state(state):
+    """旧版本、当前版本都认；比当前新的版本、空对象、关键字段不合法都停下"""
+    version = state.get('version', 1)
+    if not isinstance(version, int) or isinstance(version, bool) or version > POLICY:
+        raise ValueError(f'状态版本 {version!r} 比脚本新，请更新脚本')
+    for key, kind in (('platforms', dict), ('items', dict), ('incidents', list)):
+        if not isinstance(state.get(key), kind):
+            raise ValueError(f'{key} 缺失或类型不对')
+    for platform, info in state['platforms'].items():
+        if not isinstance(info, dict):
+            raise ValueError(f'{platform} 的状态不是对象')
+        for key in ('paused_until', 'next_run_at', 'budget', 'last_incident_at', 'calibration_until', 'calibration_left'):
+            if info.get(key) is not None:
+                finite(info[key], f'{platform}.{key}', 0)
+        for entry in info.get('usage', []):
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise ValueError(f'{platform}.usage 记录不对：{entry!r}')
+            finite(entry[0], f'{platform}.usage 时间', 0)
+            finite(entry[1], f'{platform}.usage 用量', 0)
+    for record_id, meta in state['items'].items():
+        if not isinstance(meta, dict) or not isinstance(meta.get('folder'), str):
+            raise ValueError(f'作品 {record_id} 的状态不对')
+    return state
+
+
+def fresh_state():
+    return {'version': POLICY, 'batches': 0, 'next_run_at': 0, 'platforms': {}, 'items': {}, 'incidents': []}
+
+
+def platform_state(state, platform):
+    """取一个平台的状态，缺的字段补默认值"""
+    info = state['platforms'].setdefault(platform, {})
+    if 'budget' not in info:
+        info.update(budget=BUDGET_START.get(platform, 24), last_incident_at=None, last_adjustment_at=None,
+                    calibration_until=0, calibration_left=None)
+    for key, value in {'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None, 'auth_lost': False,
+                       'failures': 0, 'usage': [], 'sessions': [], 'sessions_run': 0, 'max_wait': WAIT_START,
+                       'next_run_at': 0, 'calibration_left': None, 'calibration_until': 0}.items():
+        info.setdefault(key, value)
+    info['budget'] = min(max(int(info['budget']), BUDGET_MIN), BUDGET_MAX)
+    info['max_wait'] = min(max(int(info['max_wait'] or WAIT_START), WAIT_START), WAIT_MAX)
+    return info
+
+
+def migrate(state, platforms):
+    """旧策略的状态整体迁一次：去掉速度档、天花板、条数上限和跨轮游标，保留暂停、登录和出事记录；
+    已经跑了一阵的平台不重走头几轮的密集节奏，迁移后 24 小时是校准期，最多用两份起始预算"""
+    if state.get('version') == POLICY and all('calibration_left' in info for info in state['platforms'].values()):
+        return state
+    old = state.get('version', 1) < POLICY
+    for key in ('cursors', 'cursor_at', 'experiments', 'rotation'):
+        state.pop(key, None)
+    for platform in sorted(set(platforms) | set(state['platforms'])):
+        if platform not in NAMES:
+            continue
+        info = state['platforms'].setdefault(platform, {})
+        if 'budget' not in info:
+            risky = [i['time'] for i in state['incidents'] if i.get('platform') == platform and i.get('code') in RISK]
+            for key in ('level', 'ceiling', 'ceiling_at', 'daily_cap', 'local_top', 'streak', 'empty', 'cap_raised_at', 'history'):
+                info.pop(key, None)
+            info.update(budget=BUDGET_START[platform], last_incident_at=max(risky) if risky else None, last_adjustment_at=None,
+                        next_run_at=info.get('next_run_at') or state.get('next_run_at', 0))
+        if 'calibration_left' not in info:
+            seasoned = old or state.get('batches', 0) > EARLY_SESSIONS
+            spent = sum(units for t, units in info.get('usage', []) if now() - t < DAY)
+            info['calibration_until'] = now() + DAY if seasoned else 0
+            info['calibration_left'] = max(0, 2 * BUDGET_START[platform] - spent) if seasoned else None
+            if seasoned:
+                info['sessions_run'] = max(info.get('sessions_run', 0), EARLY_SESSIONS)
+        platform_state(state, platform)
+    for meta in state['items'].values():
+        if 'topics' not in meta:
+            meta['topics'] = [meta.pop('topic')] if meta.get('topic') else []
+        if 'detail' not in meta or (meta.get('keyword') == '' and not meta.get('transcript')):
+            # 旧策略每条都取过详情；没拿到可用字幕的不算完整，再在搜索里遇到时可以重新点开
+            # （keyword 为空的是上一版迁移过来的，当时一律标成了完整，这里重新判断）
+            record = load_record(meta) or {}
+            has_input = (record.get('subtitles') or {}).get('status') == 'available' or record.get('contentType') != 'video' or meta.get('transcript')
+            meta.update(detail=bool(has_input), score=meta.get('score') or RELEVANT, source='search', tries=0, next_try=0)
+            meta.setdefault('keyword', '')
+    state['version'] = POLICY
+    return state
+
+
+def used_today(info):
+    """近 24 小时这个平台用掉（含正在预留）的访问动作（U）；顺手丢掉更早的记录"""
+    info['usage'] = [entry for entry in info['usage'] if now() - entry[0] < DAY]
+    return sum(units for _, units in info['usage'])
+
+
+# ---------- 相关程度 ----------
+
+def normalize(text):
+    return unicodedata.normalize('NFKC', text or '').lower()
+
+
+def usable(word):
+    return len(word) >= 2 and word not in GENERIC and not word.isdigit() and not re.fullmatch(r'\d+月', word)
+
+
+def topic_terms(topic):
+    """(核心词, 辅助词)：核心词默认取每个关键词的第一个词，辅助词是关键词里其余的词和 match_terms"""
+    keywords = [normalize(k).split() for k in topic.get('keywords') or [topic.get('name', '')]]
+    core = {normalize(word) for word in topic.get('core_terms') or []} or {words[0] for words in keywords if words and usable(words[0])}
+    extra = {word for words in keywords for word in words[1:]} | {normalize(word) for word in topic.get('match_terms') or []}
+    return core, {word for word in extra if usable(word)} - core
+
+
+def score(record, topic):
+    """和题目的相关程度：没命中核心词就是 0；核心词在标题里最重，辅助词只加分，多词关键词整句出现再加，
+    标题里有核心词但还没正文的加一点（点开有用）"""
+    title, body = normalize(record.get('title')), normalize(record.get('text'))
+    if any(normalize(word) in title + body for word in topic.get('exclude_terms') or []):
+        return 0
+    core, extra = topic_terms(topic)
+    core_title = {word for word in core if word in title}
+    core_body = {word for word in core if word in body} - core_title
+    if not core_title and not core_body:
+        return 0
+    extra_title = {word for word in extra if word in title}
+    extra_body = {word for word in extra if word in body} - extra_title
+    value = min(4 * len(core_title), 8) + min(2 * len(extra_title), 6) + min(2 * len(core_body) + len(extra_body), 3)
+    joined = (title + body).replace(' ', '')
+    phrases = [normalize(phrase) for phrase in topic.get('keywords') or [] if len(normalize(phrase).split()) >= 2]
+    if any(phrase.replace(' ', '') in joined for phrase in phrases):
+        value += 3
+    if core_title and len((record.get('text') or '').strip()) < 50:
+        value += 2
+    if topic.get('prefer') and record.get('contentType') == topic['prefer']:
+        value += 1
+    return value
+
+
+def pick_weighted(candidates, count):
+    """按 (分数-5)² 加权、不放回地挑几条"""
+    pool, chosen = list(candidates), []
+    while pool and len(chosen) < count:
+        weights = [max(value - 5, 1) ** 2 for value, _ in pool]
+        index = random.choices(range(len(pool)), weights)[0]
+        chosen.append(pool.pop(index))
+    return chosen
+
+
+# ---------- 归档 ----------
+
+def item_folder(topic, record):
+    published = (record.get('publishedAt') or '')[:10] or datetime.now().strftime('%Y-%m-%d')
+    short = record['id'].split(':')[-1][-8:]
+    return ROOT / safe_name(topic['name'], 40) / NAMES[record['platform']] / f'{published} {safe_name(record.get("title"))} {short}'
+
+
+def write_body(folder, record, meta):
+    stats = record.get('statistics') or {}
+    lines = [f'# {record.get("title") or "无标题"}', '',
+             f'- 平台：{NAMES.get(record["platform"], record["platform"])} · {record.get("contentType") or ""}',
+             f'- 作者：{record.get("author") or "未知"}',
+             f'- 发布：{(record.get("publishedAt") or "未知")[:16].replace("T", " ")}',
+             f'- 点赞：{stats.get("likes", record.get("likes", "未知"))}',
+             f'- 链接：{record.get("url") or ""}',
+             f'- 来自：{"、".join(meta["topics"])} / {meta["keyword"]}（{"推荐" if meta.get("source") == "feed" else "搜索"}）', '',
+             '## 正文', '', (record.get('text') or '（没有正文）').strip(), '']
+    (folder / '正文.md').write_text('\n'.join(lines), encoding='utf-8')
+
+
+def merge(saved, record):
+    """详情并进已有材料：空值不覆盖；已经拿到的字幕不被“没拿到”覆盖"""
+    for key, value in record.items():
+        if value in (None, '', [], {}):
+            continue
+        if key == 'subtitles' and (saved.get('subtitles') or {}).get('status') == 'available' and (value or {}).get('status') != 'available':
+            continue
+        saved[key] = value
+    return saved
+
+
+def archive(state, topic, keyword, record, relevance, source='search', full=False):
+    """存一条作品；已存过的只补题目关联，拿到详情时合并字段并刷新标题作者，返回 (meta, 是不是新的)"""
+    meta = state['items'].get(record['id'])
+    fresh = meta is None
+    if fresh:
+        folder = item_folder(topic, record)
+        meta = state['items'][record['id']] = {
+            'topics': [topic['name']], 'platform': record['platform'], 'title': record.get('title') or '',
+            'author': record.get('author') or '', 'url': record.get('url') or '', 'folder': str(folder),
+            'collected_at': now(), 'type': record.get('contentType') or '', 'score': relevance, 'source': source,
+            'keyword': keyword, 'detail': False, 'tries': 0, 'next_try': 0,
+        }
+        saved = dict(record)
+    else:
+        folder = Path(meta['folder'])
+        if topic['name'] not in meta.setdefault('topics', []):
+            meta['topics'].append(topic['name'])
+        meta['score'] = max(meta.get('score') or 0, relevance)
+        meta.setdefault('keyword', keyword)
+        if not full:
+            return meta, False
+        saved = merge(load_record(meta) or {}, record)
+    if full:
+        # 拿到完整详情：之前因为缺字幕、缺媒体失败的整理重新排队
+        meta.update(detail=True, tries=0, next_try=0, title=saved.get('title') or meta['title'], author=saved.get('author') or meta['author'])
+    folder.mkdir(parents=True, exist_ok=True)
+    save_json(folder / 'item.json', saved)
+    write_body(folder, saved, meta)
+    return meta, fresh
+
+
+def load_record(meta):
+    try:
+        return json.loads((Path(meta['folder']) / 'item.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+# ---------- 一轮 ----------
+
+class Stop(Exception):
+    """这一轮到此为止：出事、冷却、掉登录、本机额度、预算或时间用完"""
+
+
+class BranchDone(Stop):
+    """只是这个分支（刷首页）分到的预算用完，这一轮接着做别的"""
+
+
+class Session:
+    """一个平台的一轮：共享一份访问动作预算，统一记账和处理错误"""
+
+    def __init__(self, state, config, platform, budget):
+        self.state, self.config, self.platform = state, config, platform
+        self.info = platform_state(state, platform)
+        self.id = uuid.uuid4().hex[:8]
+        self.budget, self.used, self.unknown = budget, 0, False
+        # 截止：20 分钟或进入静默时段，取早的；交给 CLI，它在每次放行前也看
+        quiet = quiet_starts(config, datetime.now())
+        self.stop_at = min(now() + SESSION_SECONDS, quiet or math.inf)
+        self.reason, self.exhausted, self.pending = '', False, False
+        self.new_relevant, self.processed = 0, 0
+        self.processing = False
+        self.feed_left = max(2, int(budget * FEED_SHARE))
+        self.feed_pages = random.choice(FEED_PAGES)
+        self.transcribe_left = int(config.get('transcribe_without_subtitles', 2))
+
+    def left(self):
+        """还能用多少；搜索和点开阶段给整理留一点"""
+        reserve = 0 if self.processing else min(PROCESS_RESERVE, self.budget // 4)
+        return self.budget - self.used - reserve
+
+    def call(self, args, timeout, cap=None, rows_from=None):
+        """跑一条 CLI 命令，返回 (stdout, 要不要停)：先在状态里预留额度再跑，按 run-summary 结算；
+        要停时先把暂停、出事写进状态再记日志，调用方先存好已拿到的结果再抛出"""
+        left = self.left()
+        allowance = left if cap is None else min(cap, left)
+        branch = cap is not None and cap < left
+        if allowance < 1:
+            if branch:
+                return '', BranchDone('这个分支的预算用完')
+            self.exhausted = True
+            return '', Stop('预算用完')
+        if now() >= self.stop_at:
+            return '', Stop('这一轮时间到了')
+        if in_quiet(self.config, datetime.now()):
+            return '', Stop('进入静默时段')
+        wait = self.info['max_wait']
+        timeout = max(timeout, wait + 300)
+        full = args + ['--non-interactive', '--action-budget', str(allowance), '--stop-at', str(int(self.stop_at)),
+                       '--max-wait', str(wait), '--timeout', str(timeout)]
+        # 先预留：脚本中途被杀也照全额算进 24 小时用量，下一轮不会多出额度
+        entry = [now(), allowance]
+        self.info['usage'].append(entry)
+        save_json(STATE, self.state)
+        started = now()
+        _, stdout, error = run_cli(full, timeout)
+        usage = reported_usage()
+        unknown = usage is None
+        if unknown:
+            usage, self.unknown = allowance, True
+        entry[1] = usage  # 实际用量照实记，超出给的额度也不裁
+        self.used += usage
+        rows = rows_from(stdout) if rows_from else []
+        top = worst([error] + [{'code': row['code']} for row in rows if isinstance(row, dict) and row.get('code')])
+        stop, message = self.handle(top, branch)
+        log('action', platform=self.platform, session=self.id, action=args[0], allowance=allowance, used=usage, unknown=unknown,
+            groups=(LAST_SUMMARY.get('usage') or {}).get('groups'), run_id=LAST_SUMMARY.get('run_id'),
+            started=datetime.fromtimestamp(started).isoformat(timespec='seconds'), seconds=round(now() - started), code=top.get('code'))
+        save_json(STATE, self.state)
+        if message:
+            notify(message)
+        return stdout, stop
+
+    def handle(self, error, branch=False):
+        """按最要紧的错误改状态，返回 (Stop 或 None, 要弹的通知)；只改内存，存盘和通知由调用方做"""
+        code = error.get('code') or ''
+        info = self.info
+        if not code or code in SOFT:
+            return None, None
+        if code in RISK:
+            return Stop('平台要求验证'), incident(self.state, self.platform, error)
+        if code in COOLDOWN:
+            hold(info, max(int(error.get('retry_after') or 0), 600), '上次出事的冷却还没过')
+            return Stop(info['pause_reason']), None
+        if code == AUTH:
+            return Stop('登录失效'), lose_auth(self.state, self.platform)
+        if code in LOCAL_QUOTA:
+            # 本机 10 分钟额度不够：不是平台的问题，不动预算，排队时长加一点，过会儿再来
+            info['max_wait'] = min(info['max_wait'] * 2, WAIT_MAX)
+            hold(info, max(int(error.get('retry_after') or 0), 600), '本机额度用满，稍后再来')
+            return Stop(info['pause_reason']), None
+        if code == 'BUDGET_EXHAUSTED':
+            if branch:
+                return BranchDone('这个分支的预算用完'), None
+            self.exhausted = True
+            return Stop('预算用完'), None
+        if code == 'DEADLINE_REACHED':
+            return Stop('这一轮时间到了'), None
+        info['failures'] += 1
+        minutes = min(30 * 2 ** (info['failures'] - 1), 8 * 60)
+        hold(info, minutes * 60, f'失败 {info["failures"]} 次（{code}），暂停 {minutes} 分钟')
+        return Stop(info['pause_reason']), None
+
+
+def hold(info, seconds, reason):
+    """暂停一个平台；已经有更晚的暂停（比如被要求验证）就不缩短、不改原因"""
+    until = now() + seconds
+    if until > info['paused_until']:
+        info['paused_until'], info['pause_reason'] = until, reason
+
+
+def worst(errors):
+    """几个阶段的错误里挑最要紧的：平台验证 > 冷却 > 掉登录 > 本机额度 > 预算或时间到了 > 其他 > 只是某条没成"""
+    def rank(error):
+        code = (error or {}).get('code') or ''
+        if not code:
+            return 0
+        if code in RISK:
+            return 7
+        if code in COOLDOWN:
+            return 6
+        if code == AUTH:
+            return 5
+        if code in LOCAL_QUOTA:
+            return 4
+        if code in ENDED:
+            return 3
+        return 1 if code in SOFT else 2
+    ranked = [error for error in errors if rank(error)]
+    return max(ranked, key=rank) if ranked else {}
+
+
+def incident(state, platform, error):
+    """平台要求验证：一天内第一次，预算减半、停 3 到 4 小时；一天内再出事，不再减半，停一天。只改状态，返回通知文字"""
+    info = platform_state(state, platform)
+    retry_after = int(error.get('retry_after') or 0)
+    recent = info['last_incident_at'] and now() - info['last_incident_at'] < DAY
+    before = info['budget']
+    if recent:
+        hold(info, max(retry_after, DAY + random.uniform(0, 3600)), '一天内第二次要求验证，停一天')
+    else:
+        info['budget'] = max(BUDGET_MIN, before // 2)
+        hold(info, max(retry_after, 3 * 3600 + random.uniform(0, 3600)), '平台要求验证')
+    info['pause_reason'] = '一天内第二次要求验证，停一天' if recent else '平台要求验证'
+    info['last_incident_at'] = now()
+    state['incidents'].append({'time': now(), 'platform': platform, 'code': error.get('code'), 'budget': before})
+    log('incident', platform=platform, code=error.get('code'), budget_before=before, budget_after=info['budget'], until=stamp(info['paused_until']))
+    return f'{NAMES[platform]}要求验证，每轮预算 {before} → {info["budget"]}，暂停到 {stamp(info["paused_until"])}'
+
+
+def lose_auth(state, platform):
+    info = platform_state(state, platform)
+    info['pause_reason'] = info['pause_reason'] if now() < info['paused_until'] else '登录失效，要重新扫码'
+    if info['auth_lost']:  # 同一次掉线只提醒一次
+        return None
+    info['auth_lost'] = True
+    state['incidents'].append({'time': now(), 'platform': platform, 'code': AUTH, 'budget': info['budget']})
+    return f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码'
+
+
+def adjust_budget(info):
+    """加预算只有一条路：上次调整或出事以来有两个合格的活跃日（当天至少两轮干净、用量够一轮预算、干净的轮次有收获），
+    且有一轮干净地把预算用完、还有词没搜完；一天最多加一次，校准期不加"""
+    start = max(info['last_adjustment_at'] or 0, info['last_incident_at'] or 0)
+    if now() < (info.get('calibration_until') or 0) or now() - (info['last_adjustment_at'] or 0) < DAY:
+        return
+    days = {}
+    for entry in info['sessions']:
+        if entry['t'] > start and entry.get('clean'):
+            days.setdefault(datetime.fromtimestamp(entry['t']).date(), []).append(entry)
+    qualified = [day for day, entries in days.items()
+                 if len(entries) >= 2 and sum(e['used'] for e in entries) >= info['budget']
+                 and sum(e.get('new_relevant', 0) + e.get('processed', 0) for e in entries) > 0]
+    wanted = any(e.get('exhausted') and e.get('pending') for entries in days.values() for e in entries)
+    if len(qualified) >= 2 and wanted and info['budget'] < BUDGET_MAX:
+        before = info['budget']
+        info['budget'] = min(BUDGET_MAX, before + BUDGET_STEP)
+        info['last_adjustment_at'] = now()
+        log('budget-up', budget_before=before, budget_after=info['budget'], days=[str(day) for day in qualified])
+
+
+def open_item(session, topic, keyword, record, relevance, cap=None):
+    """点开一条：取详情（正文、字幕、媒体地址）并入材料，停一会儿，三成概率再翻一页评论"""
+    pause(short=True)
+    before = session.used
+    stdout, stop = session.call(['collect', '--platform', session.platform, '--url', record['url'], '--format', 'json'], 600,
+                                cap=cap, rows_from=parse_lines)
+    rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id') and not row.get('code')]
+    meta, _ = archive(session.state, topic, keyword, rows[0] if rows else record, relevance, full=bool(rows))
+    if stop:
+        raise stop
+    watch()
+    if random.random() < READ_COMMENTS:
+        pause(short=True)
+        args = ['comments', '--platform', session.platform, '--source', record['url'], '--format', 'json']
+        stdout, stop = session.call(args, 300, cap=None if cap is None else cap - (session.used - before))
+        comments, _, _ = parse_page(stdout)
+        if comments:
+            lines = [f'- {c.get("author") or "匿名"}（赞 {c.get("likes", 0)}）：{(c.get("text") or "").strip()}' for c in comments]
+            (Path(meta['folder']) / '评论.md').write_text('# 评论（第一页）\n\n' + '\n'.join(lines) + '\n', encoding='utf-8')
+            meta['comments'] = True
+        if stop:
+            raise stop
+
+
+def maybe_open(session, topic, keyword, scored, cap=None):
+    """从这一页里挑几条点开：只挑够相关、还没拿到完整详情的"""
+    candidates = [(value, record) for value, record in scored
+                  if value >= OPEN and record.get('url') and not session.state['items'].get(record['id'], {}).get('detail')]
+    for value, record in pick_weighted(candidates, random.choices(*OPEN_PER_PAGE)[0]):
+        before = session.used
+        open_item(session, topic, keyword, record, value, cap() if cap else None)
+        if cap:
+            session.feed_left -= session.used - before
+
+
+def file_cards(session, topic, keyword, rows, source='search'):
+    """把一页卡片里相关的收进题目，返回 (打分后的卡片, 新增相关几条)"""
+    scored, fresh_count = [], 0
+    for record in rows:
+        value = score(record, topic)
+        scored.append((value, record))
+        if value >= RELEVANT:
+            _, fresh = archive(session.state, topic, keyword, record, value, source=source)
+            if fresh:
+                fresh_count += 1
+                session.info['collected'] += 1
+    session.new_relevant += fresh_count
+    return scored, fresh_count
+
+
+def search_keyword(session, topic, keyword):
+    """搜一个词：一页一页看卡片，挑相关的点开；翻页位置只在这一轮里有效，收益低了就不翻"""
+    cursor, low, gained = None, 0, 0
+    for index in range(PAGES_PER_KEYWORD):
+        if index:
+            pause()
+        args = ['search', '--platform', session.platform, '--format', 'json', '--cards', '--max-pages', '1', '--limit', '50']
+        stdout, stop = session.call(args + (['--cursor', cursor] if cursor else ['--query', keyword]), 900)
+        rows, cursor, more = parse_page(stdout)
+        scored, new_relevant = file_cards(session, topic, keyword, rows)
+        gained += new_relevant
+        log('search', platform=session.platform, session=session.id, topic=topic['name'], keyword=keyword, page=index + 1,
+            got=len(rows), new_relevant=new_relevant, relevant=sum(1 for v, _ in scored if v >= RELEVANT))
+        if stop:
+            raise stop
+        maybe_open(session, topic, keyword, scored)
+        low = low + 1 if not rows or new_relevant / len(rows) < LOW_YIELD else 0
+        if not more or not cursor or gained >= ENOUGH_NEW or low >= 2:
+            return
+
+
+def scroll_feed(session, topics):
+    """刷一会儿首页推荐：整轮共用一份子预算（四分之一）和页数，推荐里点开的也从这里扣；
+    和题目相关的收进题目（来源记“推荐”），够相关的点开；这一页没有相关的就不翻了"""
+    try:
+        cursor = None
+        while session.feed_pages > 0 and session.feed_left > 0:
+            session.feed_pages -= 1
+            before = session.used
+            args = ['feed', '--platform', session.platform, '--format', 'json'] + (['--cursor', cursor] if cursor else [])
+            stdout, stop = session.call(args, 300, cap=session.feed_left)
+            session.feed_left -= session.used - before
+            cards, cursor, _ = parse_page(stdout)
+            best = {}
+            for card in cards:
+                value, topic = max(((score(card, topic), topic) for topic in topics), key=lambda pair: pair[0], default=(0, None))
+                if value >= RELEVANT:
+                    best.setdefault(topic['name'], (topic, []))[1].append(card)
+            gained = sum(file_cards(session, topic, '首页推荐', rows, source='feed')[1] for topic, rows in best.values())
+            log('feed', platform=session.platform, session=session.id, got=len(cards), relevant=sum(len(r) for _, r in best.values()), new_relevant=gained)
+            if stop:
+                raise stop
+            for topic, rows in best.values():
+                maybe_open(session, topic, '首页推荐', [(score(card, topic), card) for card in rows], cap=lambda: session.feed_left)
+            if not best or not cursor:
+                return
+            pause(short=True)
+    except BranchDone:
+        return
+
+
+def has_input(record):
+    """转写有没有东西可用：平台字幕，或者拿过详情（媒体地址由 CLI 处理，过期时它会自己重取）"""
+    return (record.get('subtitles') or {}).get('status') == 'available'
+
+
+def process(session):
+    """整理已存的相关材料：视频转文字（有字幕直接用，没字幕的每轮限几条）、图多字少的识别图中文字；
+    失败的 30 分钟、2 小时后再试，一共三次；被要求验证、额度或时间到了没跑到的不算失败"""
+    session.processing = True
+    items = [(rid, meta) for rid, meta in session.state['items'].items()
+             if meta['platform'] == session.platform and (meta.get('score') or 0) >= RELEVANT
+             and meta.get('tries', 0) < MAX_TRIES and meta.get('next_try', 0) <= now()]
+    videos, galleries = [], []
+    for rid, meta in sorted(items, key=lambda pair: -(pair[1].get('score') or 0)):
+        if len(videos) >= PROCESS_PER_SESSION and len(galleries) >= PROCESS_PER_SESSION:
+            break
+        record = load_record(meta)
+        if not record:
+            continue
+        if record.get('contentType') == 'video' and not meta.get('transcript') and len(videos) < PROCESS_PER_SESSION:
+            if has_input(record):
+                videos.append(record)
+            elif meta.get('detail') and session.transcribe_left > 0:
+                session.transcribe_left -= 1
+                videos.append(record)
+        elif (record.get('contentType') != 'video' and not meta.get('ocr') and len(galleries) < PROCESS_PER_SESSION
+              and len(record.get('images') or []) >= 2 and len((record.get('text') or '').strip()) < 100):
+            galleries.append(record)
+    for kind, chosen, extra in (('transcribe', videos, []), ('ocr', galleries, ['--auto'])):
+        if not chosen:
+            continue
+        pause(short=True)
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w', suffix='.json', dir=RUN_DIR, delete=False, encoding='utf-8') as stream:
+            json.dump({'items': chosen}, stream, ensure_ascii=False)
+            source = stream.name
+        try:
+            stdout, stop = session.call([kind, '--input', source, *extra], 1800, rows_from=parse_lines)
+        finally:
+            os.unlink(source)
+        rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id')]
+        done = store_processed(session.state, kind, rows)
+        session.processed += len(done)
+        attempted = {row['id'] for row in rows}
+        for record in chosen:
+            meta = session.state['items'][record['id']]
+            # 明确试过没成的才算一次；中途停下没轮到的不扣次数
+            if record['id'] not in done and (record['id'] in attempted or not stop):
+                meta['tries'] = meta.get('tries', 0) + 1
+                meta['next_try'] = now() + RETRY_DELAYS[min(meta['tries'], len(RETRY_DELAYS)) - 1]
+        log(kind, platform=session.platform, session=session.id, asked=len(chosen), done=len(done))
+        if stop:
+            raise stop
+
+
+def store_processed(state, kind, rows):
+    done = set()
+    for row in rows:
+        meta = state['items'].get(row.get('id'))
+        if not meta or row.get('code'):
+            continue
+        folder = Path(meta['folder'])
+        transcript = row.get('transcript') if kind == 'transcribe' else None
+        ocr = row.get('ocr') if kind == 'ocr' else None
+        if transcript and transcript.get('text'):
+            segments = transcript.get('segments') or []
+            body = '\n'.join(f'[{clock(s.get("start"))}] {s.get("text", "").strip()}' for s in segments) or transcript['text']
+            source = '平台字幕' if transcript.get('source') == 'subtitle' else '语音转写'
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / '文字稿.md').write_text(f'# 文字稿（{source}）\n\n{body}\n', encoding='utf-8')
+            meta['transcript'] = True
+            done.add(row['id'])
+        elif ocr and ocr.get('text'):
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / '图中文字.md').write_text(f'# 图中文字\n\n{ocr["text"].strip()}\n', encoding='utf-8')
+            meta['ocr'] = True
+            done.add(row['id'])
+    return done
+
+
+def topics_for(config, platform):
+    return [topic for topic in config.get('topics', []) if platform in topic.get('platforms', config.get('platforms', []))]
+
+
+def check_auth(state, platform):
+    """掉了登录的平台，到点只查一下登录状态（不搜不点）；登上了只清掉登录这一项，别的暂停不动"""
+    _, stdout, error = run_cli(['auth', 'status', '--platform', platform], 120)
+    info = platform_state(state, platform)
+    if error.get('code') in RISK:
+        notify(incident(state, platform, error))
+        return False
+    rows = parse_lines(stdout)
+    if rows and isinstance(rows[0], dict) and rows[0].get('authenticated'):
+        info['auth_lost'] = False
+        if info['pause_reason'].startswith('登录失效'):
+            info['pause_reason'] = ''
+        log('auth-back', platform=platform)
+        return True
+    return False
+
+
+def run_platform(state, config, platform):
+    """一个平台的一轮“刷手机”：先刷不刷首页、搜哪几个词、点开哪几条都随机，做到预算或时间用完为止"""
+    info = platform_state(state, platform)
+    info['last_run'] = now()
+    if now() < info['paused_until']:
+        return log('skip', platform=platform, reason=info['pause_reason'], until=stamp(info['paused_until']))
+    if in_quiet(config, datetime.now()):
+        return log('skip', platform=platform, reason='静默时段')
+    if info['auth_lost'] and not check_auth(state, platform):
+        return log('skip', platform=platform, reason='登录失效，要重新扫码')
+    left_today = DAY_MAX - used_today(info)
+    if left_today < BUDGET_MIN:
+        return log('skip', platform=platform, reason='近 24 小时访问动作到了硬上限', used=DAY_MAX - left_today)
+    calibrating = now() < (info['calibration_until'] or 0) and info['calibration_left'] is not None
+    if calibrating and info['calibration_left'] < BUDGET_MIN:
+        return log('skip', platform=platform, reason='迁移后的校准期额度用完')
+    topics = topics_for(config, platform)
+    if not topics:
+        return
+    adjust_budget(info)
+    budget = min(info['budget'], left_today, info['calibration_left'] if calibrating else math.inf)
+    session = Session(state, config, platform, int(budget))
+    keywords = [(topic, keyword) for topic in topics for keyword in (topic.get('keywords') or [topic['name']])]
+    random.shuffle(keywords)
+    serious = False
+    try:
+        if random.random() < FEED_FIRST:
+            scroll_feed(session, topics)
+            pause(short=True)
+        for index, (topic, keyword) in enumerate(keywords):
+            if index:
+                pause()
+            try:
+                search_keyword(session, topic, keyword)
+            except Stop:
+                # 预算在还有词没搜时用完，说明需求还在，可以作为加预算的依据
+                session.pending = session.exhausted and index < len(keywords) - 1
+                raise
+            if random.random() < FEED_AGAIN:
+                pause(short=True)
+                scroll_feed(session, topics)
+    except Stop as stop:
+        session.reason = str(stop)
+        serious = session.reason not in ('预算用完', '这一轮时间到了', '进入静默时段')
+    if not serious:
+        # 预算或时间到了照样整理，整理有单独留的一点预算，多数只用平台字幕和 CDN
+        try:
+            process(session)
+        except Stop as stop:
+            session.reason = session.reason or str(stop)
+    clean = session.reason in ('', '预算用完', '这一轮时间到了', '进入静默时段') and not session.unknown and session.used > 0
+    if clean:
+        info['failures'] = 0
+    if calibrating:
+        info['calibration_left'] = max(0, info['calibration_left'] - session.used)
+    info['sessions'] = [e for e in info['sessions'] if now() - e['t'] < 7 * DAY] + [{
+        't': now(), 'used': session.used, 'unknown': session.unknown, 'new_relevant': session.new_relevant,
+        'processed': session.processed, 'exhausted': session.exhausted, 'pending': session.pending,
+        'reason': session.reason, 'clean': clean,
+    }]
+    info['sessions_run'] += 1
+    log('session', platform=platform, session=session.id, budget=session.budget, used=session.used, unknown=session.unknown,
+        new_relevant=session.new_relevant, processed=session.processed, exhausted=session.exhausted, pending=session.pending,
+        reason=session.reason, clean=clean)
+
+
+def schedule_next(info, config):
+    """这个平台下一轮的时间：头几轮 30 到 60 分钟，之后中位 2.4 小时、夹在 1.5 到 4 小时；落进静默时段就挪到结束后"""
+    if info['sessions_run'] < EARLY_SESSIONS:
         delay = random.uniform(30, 60) * 60
     else:
         delay = min(max(random.lognormvariate(math.log(2.4 * 3600), 0.3), 1.5 * 3600), 4 * 3600)
@@ -624,139 +971,154 @@ def schedule_next(state, config):
         if end <= moment:
             end += timedelta(days=1)
         moment = end + timedelta(minutes=random.uniform(5, 50))
-    state['next_run_at'] = moment.timestamp()
+    info['next_run_at'] = max(moment.timestamp(), info['paused_until'])
 
 
-def run_batch(state, config, only=None):
+def run_due(state, config, only=None, manual=False):
+    """跑到点的平台；手动 now 不看时间，但暂停、静默时段和上限照样遵守，只改被跑平台的下次时间"""
     platforms = [p for p in config.get('platforms', []) if p in NAMES and (not only or p == only)]
-    random.shuffle(platforms)
-    log('batch-start', batch=state['batches'] + 1, platforms=platforms)
-    for index, platform in enumerate(platforms):
-        if not only and len(platforms) > 1 and random.random() < SIT_OUT:
-            log('skip', platform=platform, reason='这批随机歇一下')
-            continue
+    due = [p for p in platforms if manual or now() >= platform_state(state, p)['next_run_at']]
+    random.shuffle(due)
+    for index, platform in enumerate(due):
         if index:
             pause()
+        info = platform_state(state, platform)
         try:
             run_platform(state, config, platform)
-        except Exception as error:  # 单个平台出错不影响其他平台，记下来早上看
+        except OSError as error:
+            # 多半是状态存不下：不能再继续跑，免得记不住预算和暂停
             log('crash', platform=platform, error=f'{type(error).__name__}: {error}'[:300])
-            apply_outcome(state, platform, 'error', {'code': 'SCRIPT_ERROR'}, 0)
+            raise SystemExit(f'存状态失败：{error}')
+        except Exception as error:  # 单个平台出错不影响其他平台，记下来早上看；已有的更长暂停不缩短
+            log('crash', platform=platform, error=f'{type(error).__name__}: {error}'[:300])
+            info['failures'] += 1
+            hold(info, min(30 * 2 ** (info['failures'] - 1), 8 * 60) * 60, f'脚本出错（{type(error).__name__}）')
+        schedule_next(info, config)
+        state['batches'] += 1
         save_json(STATE, state)
-    state['batches'] += 1
-    schedule_next(state, config)
-    save_json(STATE, state)
-    log('batch-end', batch=state['batches'], next_run=stamp(state['next_run_at']))
-    write_reports(state, config)
+    if due:
+        everyone = [p for p in config.get('platforms', []) if p in NAMES]
+        state['next_run_at'] = min(platform_state(state, p)['next_run_at'] for p in everyone)
+        save_json(STATE, state)
+        write_reports(state, config)
+
+
+# ---------- 汇总 ----------
+
+def outcome(code):
+    if not code:
+        return '成功'
+    if code in RISK:
+        return '平台验证'
+    if code in COOLDOWN:
+        return '冷却中'
+    if code == AUTH:
+        return '掉登录'
+    if code in LOCAL_QUOTA:
+        return '本机额度'
+    if code in ENDED:
+        return '预算或时间到'
+    return '部分没成' if code in SOFT else '其他'
 
 
 def clue_rows():
-    """把历次搜索按几个猜想分组：每批条数、24 小时累计、出事后多久、几点、怎么翻页，看被要求验证集中在哪"""
+    """新策略下各类动作的结果分布（描述性统计，不直接下因果结论），按开始时间分时段；坏行跳过并计数"""
+    table, broken_lines, legacy = {}, 0, 0
     try:
-        events = [json.loads(line) for line in LOG.read_text(encoding='utf-8').splitlines() if line.strip()]
-    except (OSError, ValueError):
-        return {}
-    searches = [e for e in events if e.get('event') == 'search' or (e.get('event') in ('browse', 'feed') and e.get('code') in RISK)]
-    table, seen, last_risk, done = {}, {}, {}, []
-    for event in searches:
-        platform = event['platform']
-        moment = datetime.fromisoformat(event['time'])
-        t = moment.timestamp()
-        risky = event.get('code') in RISK
-        if event['event'] in ('browse', 'feed'):
-            bucket = '刷首页时被拦' if event['event'] == 'feed' else '点开或看评论时被拦'
-            cell = table.setdefault(platform, {}).setdefault('刷首页和点开', {}).setdefault(bucket, [0, 0])
-            cell[0] += 1
-            cell[1] += 1
-            last_risk[platform] = t
+        lines = LOG.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return {}, 0, 0
+    for line in lines:
+        try:
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError
+            if event.get('event') == 'search' and event.get('policy') != POLICY:
+                legacy += 1
+            if event.get('event') != 'action' or event.get('policy') != POLICY:
+                continue
+            moment = datetime.fromisoformat(event.get('started') or event['time'])
+        except (ValueError, KeyError, TypeError):
+            broken_lines += 1
             continue
-        vol = event.get('vol24h')
-        if vol is None:  # 老记录没存，按之前的搜索推出来
-            vol = sum(e[2] for e in done if e[0] == platform and 0 < t - e[1] < DAY)
-        since = (t - last_risk[platform]) / 3600 if platform in last_risk else None
-        paging = event.get('arm') or ('resume' if seen.get((platform, event.get('keyword')), 0) else 'fresh')
-        asked = event.get('asked') or 0
-        groups = {
-            '每批条数': '≤8' if asked <= 8 else '12–16' if asked <= 16 else '≥20',
-            '24 小时累计': '<40' if vol < 40 else '40–79' if vol < 80 else '≥80',
-            '离上次出事': '没出过或超过一天' if since is None or since >= 24 else '一天内',
-            '时段': '凌晨 0–7' if moment.hour < 7 else '上午 7–12' if moment.hour < 12 else '下午 12–18' if moment.hour < 18 else '晚上 18–24',
-            '翻页方式': {'fresh': '新词第一页', 'resume': '接着旧搜索翻', 'restart': '旧词重新从第一页'}.get(paging, paging),
-        }
-        if event.get('fed') is not None:
-            groups['搜之前刷没刷首页'] = '刷了' if event['fed'] else '没刷'
-            groups['这轮第几次搜'] = '第 1 次' if event.get('nth', 1) == 1 else '第 2 次以后'
-        for name, bucket in groups.items():
-            cell = table.setdefault(platform, {}).setdefault(name, {}).setdefault(bucket, [0, 0])
-            cell[0] += 1
-            cell[1] += risky
-        seen[(platform, event.get('keyword'))] = seen.get((platform, event.get('keyword')), 0) + (event.get('got') or 0)
-        done.append((platform, t, event.get('got') or 0))
-        if risky:
-            last_risk[platform] = t
-    return table
+        hour = '凌晨' if moment.hour < 7 else '上午' if moment.hour < 12 else '下午' if moment.hour < 18 else '晚上'
+        row = table.setdefault(event.get('platform'), {}).setdefault((event.get('action') or '?', hour), {})
+        key = outcome(event.get('code'))
+        row[key] = row.get(key, 0) + 1
+    return table, broken_lines, legacy
 
 
 def write_reports(state, config):
     items = state['items']
-    day = now() - 86400
-    lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 已跑 {state["batches"]} 批 · 下一批约 {stamp(state["next_run_at"])}', '',
-             '| 平台 | 档位（每批条数） | 天花板 | 24 小时上限 | 累计 | 近 24 小时 | 状态 |', '| --- | --- | --- | --- | --- | --- | --- |']
+    day = now() - DAY
+    lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 已跑 {state["batches"]} 轮 · 最近的一轮约 {stamp(state.get("next_run_at"))}', '',
+             '| 平台 | 每轮预算 | 近 24 小时动作 | 累计材料 | 近 24 小时新增 | 下一轮 | 状态 |', '| --- | --- | --- | --- | --- | --- | --- |']
     for platform in config.get('platforms', []):
+        if platform not in NAMES:
+            continue
         info = platform_state(state, platform)
         recent = sum(1 for meta in items.values() if meta['platform'] == platform and meta['collected_at'] > day)
-        ceiling = '—' if info['ceiling'] is None else f'第 {info["ceiling"] + 1} 档'
-        status = f'暂停到 {stamp(info["paused_until"])}：{info["pause_reason"]}' if now() < info['paused_until'] else '正常'
-        cap = '—' if not info['daily_cap'] else f'{info["daily_cap"]} 条'
-        lines.append(f'| {NAMES[platform]} | 第 {info["level"] + 1} 档（{LEVELS[info["level"]]} 条） | {ceiling} | {cap} | {info["collected"]} | {recent} | {status} |')
-    lines += ['', '## 题目', '']
+        if info['auth_lost']:
+            status = '登录失效，要重新扫码'
+        elif now() < info['paused_until']:
+            status = f'暂停到 {stamp(info["paused_until"])}：{info["pause_reason"]}'
+        elif now() < (info['calibration_until'] or 0) and info['calibration_left'] is not None:
+            status = f'校准期，还能用 {info["calibration_left"]} U'
+        else:
+            status = '正常'
+        top = '（到顶）' if info['budget'] >= BUDGET_MAX else ''
+        lines.append(f'| {NAMES[platform]} | {info["budget"]} U{top} | {used_today(info)} / {DAY_MAX} | {info["collected"]} | {recent} | {stamp(info["next_run_at"])} | {status} |')
+    lines += ['', 'U 是访问动作：经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1；下载图片视频走 CDN，不算', '', '## 题目', '']
     for topic in config.get('topics', []):
-        count = sum(1 for meta in items.values() if meta['topic'] == topic['name'])
+        count = sum(1 for meta in items.values() if topic['name'] in meta.get('topics', []))
         lines.append(f'- [{topic["name"]}]({safe_name(topic["name"], 40)}/索引.md)：{count} 条')
     lines += ['', '## 需要留意的事', '']
     incidents = state['incidents'][-10:]
-    lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}（当时第 {i["level"]} 档）' for i in reversed(incidents)] or ['- 暂时没有']
-    lines += ['', '## 风控线索', '', '每次搜索按几个猜想分组，格子里是“搜索次数 / 其中被要求验证”；哪组出事比例明显高，哪个猜想就更可信', '']
-    clues = clue_rows()
+    lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}' for i in reversed(incidents)] or ['- 暂时没有']
+    table, broken_lines, legacy = clue_rows()
+    lines += ['', '## 各类动作的结果', '', f'只统计第 {POLICY} 版策略（之前的 {legacy} 次搜索不混进来），按开始时间分时段；只是描述，不直接说明因果', '']
     for platform in config.get('platforms', []):
-        groups = clues.get(platform) or {}
-        if not any(cell[1] for buckets in groups.values() for cell in buckets.values()):
-            lines += ['', f'- {NAMES[platform]}：没被要求验证过，暂时没有可比的']
+        rows = table.get(platform) or {}
+        if not rows or platform not in NAMES:
             continue
-        lines += ['', f'### {NAMES[platform]}', '', '| 猜想 | 分组 |', '| --- | --- |']
-        for name, buckets in groups.items():
-            cells = ' · '.join(f'{bucket} {count}/{risky}' for bucket, (count, risky) in sorted(buckets.items()))
-            lines.append(f'| {name} | {cells} |')
-    lines += ['', '逐批明细在 `_运行/runs.jsonl`，题目在 `题目.json`', '']
+        lines += [f'### {NAMES[platform]}', '', '| 动作 | 时段 | 结果 |', '| --- | --- | --- |']
+        for (action, hour), counts in sorted(rows.items()):
+            lines.append(f'| {action} | {hour} | {" · ".join(f"{key} {value}" for key, value in sorted(counts.items()))} |')
+        lines.append('')
+    if broken_lines:
+        lines.append(f'日志里有 {broken_lines} 行读不了，已跳过')
+    lines += ['', '逐条明细在 `_运行/runs.jsonl`，题目在 `题目.json`', '']
     REPORT.write_text('\n'.join(lines), encoding='utf-8')
     for topic in config.get('topics', []):
         folder = ROOT / safe_name(topic['name'], 40)
-        rows = sorted((meta for meta in items.values() if meta['topic'] == topic['name']), key=lambda m: m['collected_at'], reverse=True)
+        rows = sorted((meta for meta in items.values() if topic['name'] in meta.get('topics', [])), key=lambda m: m['collected_at'], reverse=True)
         if not rows:
             continue
+        folder.mkdir(parents=True, exist_ok=True)
         body = [f'# {topic["name"]}', '', f'关键词：{"、".join(topic.get("keywords") or [])} · 共 {len(rows)} 条，新的在前', '']
         for meta in rows:
-            relative = Path(meta['folder']).relative_to(folder)
-            marks = ''.join([' 🎙️' if meta.get('transcript') else '', ' 🖼️' if meta.get('ocr') else ''])
+            relative = Path(os.path.relpath(meta['folder'], folder))
+            marks = ''.join([' 🎙️' if meta.get('transcript') else '', ' 🖼️' if meta.get('ocr') else '', ' 💬' if meta.get('comments') else '',
+                             ' 📌' if meta.get('source') == 'feed' else ''])
             body.append(f'- {NAMES[meta["platform"]]} · [{meta["title"] or "无标题"}]({relative.as_posix().replace(" ", "%20")}/正文.md) · {meta["author"]}{marks} · [原文]({meta["url"]})')
-        (folder / '索引.md').write_text('\n'.join(body) + '\n\n🎙️ 有文字稿 · 🖼️ 有图中文字\n', encoding='utf-8')
+        (folder / '索引.md').write_text('\n'.join(body) + '\n\n🎙️ 有文字稿 · 🖼️ 有图中文字 · 💬 有评论 · 📌 来自首页推荐\n', encoding='utf-8')
 
+
+# ---------- 入口 ----------
 
 def install():
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    python = sys.executable
-    plist = f'''<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>{LABEL}</string>
-<key>ProgramArguments</key><array><string>{python}</string><string>{Path(__file__).resolve()}</string><string>tick</string></array>
-<key>StartInterval</key><integer>900</integer>
-<key>RunAtLoad</key><true/>
-<key>StandardOutPath</key><string>{RUN_DIR / 'launchd.log'}</string>
-<key>StandardErrorPath</key><string>{RUN_DIR / 'launchd.log'}</string>
-</dict></plist>
-'''
-    PLIST.write_text(plist, encoding='utf-8')
+    env = {'TOPIC_ROOT': str(ROOT), 'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'}
+    # 手动跑和定时跑要用同一个 CLI、同一份登录和节流状态
+    for key in ('MEDIACRAWLER_CLI', 'MEDIACRAWLER_DATA_DIR'):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    plist = {
+        'Label': LABEL, 'ProgramArguments': [sys.executable, str(Path(__file__).resolve()), 'tick'],
+        'StartInterval': 900, 'RunAtLoad': True, 'EnvironmentVariables': env,
+        'StandardOutPath': str(RUN_DIR / 'launchd.log'), 'StandardErrorPath': str(RUN_DIR / 'launchd.log'),
+    }
+    PLIST.write_bytes(plistlib.dumps(plist))
     subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], capture_output=True)
     subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(PLIST)], check=True)
     print(f'已挂上定时任务，每 15 分钟检查一次：{PLIST}')
@@ -766,6 +1128,26 @@ def uninstall():
     subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], capture_output=True)
     PLIST.unlink(missing_ok=True)
     print('已摘掉定时任务')
+
+
+def load_all():
+    """读题目和状态并校验，不合法就停；状态没有就新建，旧版本整体迁移后马上存一次"""
+    if not CONFIG.exists():
+        save_json(CONFIG, DEFAULT_CONFIG)
+    config = load_strict(CONFIG, DEFAULT_CONFIG)
+    try:
+        validate_config(config)
+    except ValueError as error:
+        broken(CONFIG, error)
+    raw = load_strict(STATE, None)
+    try:
+        state = migrate(validate_state(raw), config.get('platforms', [])) if raw is not None else fresh_state()
+    except (ValueError, KeyError, TypeError) as error:
+        broken(STATE, error)
+    save_json(STATE, state)
+    for name in (STATE.name, CONFIG.name):
+        (RUN_DIR / f'{name}.broken').unlink(missing_ok=True)
+    return config, state
 
 
 def main():
@@ -778,22 +1160,17 @@ def main():
     if options.command == 'uninstall':
         return uninstall()
     RUN_DIR.mkdir(parents=True, exist_ok=True)
-    if not CONFIG.exists():
-        save_json(CONFIG, DEFAULT_CONFIG)
-    config = load_strict(CONFIG, DEFAULT_CONFIG)
     with (RUN_DIR / 'lock').open('w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return  # 上一批还在跑
-        state = load_strict(STATE, None) or fresh_state()
-        for name in (STATE.name, CONFIG.name):
-            (RUN_DIR / f'{name}.broken').unlink(missing_ok=True)
+            return  # 上一轮还在跑
+        config, state = load_all()
         if options.command == 'report':
             return write_reports(state, config)
-        if options.command == 'tick' and (now() < state['next_run_at'] or in_quiet(config, datetime.now())):
+        if options.command == 'tick' and in_quiet(config, datetime.now()):
             return
-        run_batch(state, config, options.platform)
+        run_due(state, config, options.platform, manual=options.command == 'now')
 
 
 if __name__ == '__main__':

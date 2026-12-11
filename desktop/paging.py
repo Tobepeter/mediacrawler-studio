@@ -122,8 +122,12 @@ class Page:
 
 
 async def walk(runner, fetch, save, publish, position, skip=0, max_pages=None, empty_retries=0, label='平台', noun='内容', one_page=False):
-    """逐页逐条保存，数量够了或被风控时把位置精确到页内，续采不漏不重"""
+    """逐页逐条保存，数量够了或被风控时把位置精确到页内，续采不漏不重
+    请求里带 max_pages 时最多翻这么多页（命令行 --max-pages），翻完停在下一页开头"""
     store, empty = runner.store, 0
+    requested = runner.request.get('max_pages')
+    if isinstance(requested, int) and requested > 0:
+        max_pages = min(max_pages or requested, requested)
     for _ in range(max_pages) if max_pages else forever():
         page = await fetch(position)
         if not page.rows:
