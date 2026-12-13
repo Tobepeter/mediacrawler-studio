@@ -331,6 +331,37 @@ def test_budget_exhausted_ends_session_cleanly_and_leaves_room_to_process(runner
     assert last['exhausted'] and last['pending'] and last['clean'] and last['used'] == 9
 
 
+def test_budget_stays_below_incident_level_for_a_week(runner):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'xhs')
+    info['budget'] = 32
+    runner.incident(state, 'xhs', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    assert info['budget'] == 16 and info['ceiling'] == 24
+    # 没恢复又出事：线不动，期限顺延
+    runner.clock_state['t'] += 5 * 3600
+    runner.incident(state, 'xhs', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    assert info['budget'] == 16 and info['ceiling'] == 24 and info['ceiling_until'] == runner.now() + 7 * runner.DAY
+    good = {'used': 32, 'new_relevant': 3, 'processed': 0, 'exhausted': True, 'pending': True, 'clean': True}
+
+    def grow():
+        runner.clock_state['t'] += 3 * runner.DAY
+        info['sessions'] = [{**good, 't': runner.now() - runner.DAY * day - 60 * k} for day in (1, 2) for k in range(2)]
+        runner.adjust_budget(info)
+
+    grow()
+    assert info['budget'] == 24
+    grow()
+    assert info['budget'] == 24  # 一周内不碰出事时的 32
+    grow()
+    assert info['budget'] == 32  # 过了一周照常涨
+    # 一周内再出事：线取更低的那条
+    info['ceiling'], info['ceiling_until'] = 40, runner.now() + runner.DAY
+    info['sessions'].append({**good, 't': runner.now()})
+    runner.clock_state['t'] += 60
+    runner.incident(state, 'xhs', {'code': 'SEARCH_VERIFICATION_REQUIRED'})
+    assert info['budget'] == 16 and info['ceiling'] == 24
+
+
 def test_budget_grows_only_after_two_qualified_days(runner):
     state = runner.fresh_state()
     info = runner.platform_state(state, 'dy')

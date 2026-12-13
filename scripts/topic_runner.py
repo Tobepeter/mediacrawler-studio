@@ -58,6 +58,7 @@ SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'audio_unavailable', 'unsu
 # 每轮预算（U）：起点、下限、单轮硬上限、每次加多少、24 小时硬上限
 BUDGET_START = {'dy': 24, 'xhs': 24, 'bili': 64}
 BUDGET_MIN, BUDGET_MAX, BUDGET_STEP, DAY_MAX = 8, 128, 8, 512
+CEILING_DAYS = 7  # 出事后这么多天内，预算最多涨回出事时的下一档
 SESSION_SECONDS = 20 * 60  # 一轮最多 20 分钟，到点 CLI 也不再发起新访问
 # 刷首页：开头刷的概率、中途再刷的概率、一轮最多占预算的比例和最多几页
 FEED_FIRST, FEED_AGAIN, FEED_SHARE, FEED_PAGES = 0.5, 0.15, 0.25, [1, 1, 2]
@@ -310,7 +311,8 @@ def validate_state(state):
     for platform, info in state['platforms'].items():
         if not isinstance(info, dict):
             raise ValueError(f'{platform} 的状态不是对象')
-        for key in ('paused_until', 'next_run_at', 'budget', 'last_incident_at', 'calibration_until', 'calibration_left'):
+        for key in ('paused_until', 'next_run_at', 'budget', 'last_incident_at', 'calibration_until', 'calibration_left',
+                    'ceiling', 'ceiling_until'):
             if info.get(key) is not None:
                 finite(info[key], f'{platform}.{key}', 0)
         for entry in info.get('usage', []):
@@ -336,7 +338,8 @@ def platform_state(state, platform):
                     calibration_until=0, calibration_left=None)
     for key, value in {'paused_until': 0, 'pause_reason': '', 'collected': 0, 'last_run': None, 'auth_lost': False,
                        'failures': 0, 'usage': [], 'sessions': [], 'sessions_run': 0, 'max_wait': WAIT_START,
-                       'next_run_at': 0, 'calibration_left': None, 'calibration_until': 0}.items():
+                       'next_run_at': 0, 'calibration_left': None, 'calibration_until': 0,
+                       'ceiling': None, 'ceiling_until': 0}.items():
         info.setdefault(key, value)
     info['budget'] = min(max(int(info['budget']), BUDGET_MIN), BUDGET_MAX)
     info['max_wait'] = min(max(int(info['max_wait'] or WAIT_START), WAIT_START), WAIT_MAX)
@@ -656,7 +659,8 @@ def worst(errors):
 
 def incident(state, platform, error):
     """平台要求验证：一般是预算减半、停 3 到 4 小时；上次出事后还没干净跑过一轮、24 小时内又出事，说明平台还盯着，
-    不再减半，停一天。恢复后干净跑过再出事，按新的一次算。只改状态，返回通知文字"""
+    不再减半，停一天。恢复后干净跑过再出事，按新的一次算。出事时的预算记为碰过的线，一周内最多涨回它的下一档；
+    没恢复又出事只延长这条线的期限。只改状态，返回通知文字"""
     info = platform_state(state, platform)
     retry_after = int(error.get('retry_after') or 0)
     last = info['last_incident_at']
@@ -668,6 +672,10 @@ def incident(state, platform, error):
     else:
         info['budget'] = max(BUDGET_MIN, before // 2)
         hold(info, max(retry_after, 3 * 3600 + random.uniform(0, 3600)), '平台要求验证')
+        line = max(BUDGET_MIN, before - BUDGET_STEP)
+        info['ceiling'] = min(info['ceiling'], line) if ceiling_active(info) else line
+    if info['ceiling'] is not None:
+        info['ceiling_until'] = now() + CEILING_DAYS * DAY
     info['pause_reason'] = '恢复后没跑通又被要求验证，停一天' if recent else '平台要求验证'
     info['last_incident_at'] = now()
     state['incidents'].append({'time': now(), 'platform': platform, 'code': error.get('code'), 'budget': before})
@@ -685,9 +693,13 @@ def lose_auth(state, platform):
     return f'{NAMES[platform]}的 CLI 登录失效了，需要重新扫码'
 
 
+def ceiling_active(info):
+    return info['ceiling'] is not None and now() < info['ceiling_until']
+
+
 def adjust_budget(info):
     """加预算只有一条路：上次调整或出事以来有两个合格的活跃日（当天至少两轮干净、用量够一轮预算、干净的轮次有收获），
-    且有一轮干净地把预算用完、还有词没搜完；一天最多加一次，校准期不加"""
+    且有一轮干净地把预算用完、还有词没搜完；一天最多加一次，校准期不加，出事后一周内不超过出事时的下一档"""
     start = max(info['last_adjustment_at'] or 0, info['last_incident_at'] or 0)
     if now() < (info.get('calibration_until') or 0) or now() - (info['last_adjustment_at'] or 0) < DAY:
         return
@@ -699,9 +711,10 @@ def adjust_budget(info):
                  if len(entries) >= 2 and sum(e['used'] for e in entries) >= info['budget']
                  and sum(e.get('new_relevant', 0) + e.get('processed', 0) for e in entries) > 0]
     wanted = any(e.get('exhausted') and e.get('pending') for entries in days.values() for e in entries)
-    if len(qualified) >= 2 and wanted and info['budget'] < BUDGET_MAX:
+    top = info['ceiling'] if ceiling_active(info) else BUDGET_MAX
+    if len(qualified) >= 2 and wanted and info['budget'] < top:
         before = info['budget']
-        info['budget'] = min(BUDGET_MAX, before + BUDGET_STEP)
+        info['budget'] = min(top, before + BUDGET_STEP)
         info['last_adjustment_at'] = now()
         log('budget-up', budget_before=before, budget_after=info['budget'], days=[str(day) for day in qualified])
 
@@ -1109,6 +1122,8 @@ def write_reports(state, config):
         else:
             status = '正常'
         top = '（到顶）' if info['budget'] >= BUDGET_MAX else ''
+        if ceiling_active(info):
+            top = f'（{stamp(info["ceiling_until"])} 前最多 {info["ceiling"]}）'
         lines.append(f'| {NAMES[platform]} | {info["budget"]} U{top} | {used_today(info)} / {DAY_MAX} | {info["collected"]} | {recent} | {stamp(info["next_run_at"])} | {status} |')
     lines += ['', 'U 是访问动作：经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1；下载图片视频走 CDN，不算', '', '## 题目', '']
     for topic in config.get('topics', []):
