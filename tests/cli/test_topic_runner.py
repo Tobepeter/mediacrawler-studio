@@ -45,9 +45,13 @@ def page(rows, cursor=None):
 
 def fake_cli(runner, monkeypatch, respond, used=1):
     """假 CLI：respond(args) 返回 (stdout, 错误)；照常报上用量（used=None 表示没报）"""
-    calls = []
+    calls, closes = [], []
+    runner.closes = closes
 
     def run(args, timeout):
+        if args[:2] == ['session', 'close']:  # 一轮结束关浏览器，不是访问动作，单独记
+            closes.append(args)
+            return 0, '{"closed": true}', {}
         calls.append(args)
         stdout, error = respond(args)
         runner.LAST_SUMMARY.clear()
@@ -627,3 +631,15 @@ def test_transcribe_media_unavailable_sends_item_back_to_refresh(runner, monkeyp
                      if args[0] == 'collect' else (json.dumps({'id': 'dy:1', 'transcript': {'text': '好'}}), None), used=1)
     runner.process(runner.Session(state, CONFIG, 'dy', 24))
     assert [args[0] for args in calls] == ['collect', 'transcribe'] and meta['transcript'] and meta['tries'] == 0
+
+
+def test_round_ends_by_closing_browser_unless_verification_is_showing(runner, monkeypatch):
+    state = runner.fresh_state()
+    fake_cli(runner, monkeypatch, lambda args: (page([card(1)]), None))
+    runner.run_platform(state, CONFIG, 'dy')
+    assert runner.closes == [['session', 'close', '--platform', 'dy']]
+    runner.clock_state['t'] += runner.DAY
+    runner.platform_state(state, 'dy')['next_run_at'] = 0
+    fake_cli(runner, monkeypatch, lambda args: ('', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
+    runner.run_platform(state, CONFIG, 'dy')
+    assert runner.closes == []  # 停在验证页，留给人处理

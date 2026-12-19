@@ -7,7 +7,7 @@ from typing import Optional
 
 import typer
 from mediacrawler_cli.runtime import CLIError, run, recover
-from mediacrawler_cli.state import PLATFORMS
+from mediacrawler_cli.state import PLATFORMS, paths
 from desktop.health import POLICY
 
 app = typer.Typer(help='独立采集 CLI，结果输出 stdout，登录提示输出 stderr', no_args_is_help=True)
@@ -65,6 +65,8 @@ MAX_WAIT = typer.Option(DEFAULT_MAX_WAIT, '--max-wait', min=0, max=600,
                         help='单次最多排队多少秒，包括等 10 分钟额度恢复。开始前超过返回 RATE_WAIT_EXCEEDED，开始后额度用满且超过返回 RATE_LIMITED，都带 retry_after；要小于 --timeout')
 ACTION_BUDGET = typer.Option(None, '--action-budget', min=1, help='这次最多放行几次访问动作（经节流的一次搜索页、详情、评论页等记 1），用完返回 BUDGET_EXHAUSTED；结束时 stderr 的 run-summary 给出实际用量')
 STOP_AT = typer.Option(None, '--stop-at', min=0, help='截止时刻（Unix 秒），过了就不再发起新的访问、排队排到它之后也不发，返回 DEADLINE_REACHED；定时任务用来守住静默时段和单轮时长')
+CLOSE = typer.Option(False, '--close', help='做完就关掉浏览器；默认留着给下一条命令接着用，空闲约 10 分钟自动关')
+HEADLESS = typer.Option(False, '--headless', help='用无头浏览器（没有显示器的环境才用）；默认是放在屏幕角落的普通 Chrome 窗口')
 NO_THROTTLE = typer.Option(False, '--no-throttle', help='跳过本地节流直接请求，可能触发平台验证，只在排查时手动使用')
 
 
@@ -83,7 +85,7 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
                    mode='search', query='', limit=5, comments=False, replies=False,
                    qr='terminal', login_timeout=300, timeout=900,
                    non_interactive=False, lock_timeout=0, format='jsonl',
-                   max_wait=DEFAULT_MAX_WAIT, no_throttle=False, action_budget=None, stop_at=None)
+                   max_wait=DEFAULT_MAX_WAIT, no_throttle=False, action_budget=None, stop_at=None, close=False, headless=False)
     request.update(options)
     if request['max_wait'] > DEFAULT_MAX_WAIT and request['max_wait'] >= request['timeout']:
         raise typer.BadParameter('--timeout 要大于 --max-wait，否则排队途中任务就超时了')
@@ -125,7 +127,7 @@ def collect(platform: str = typer.Option(...), query: Optional[str] = None, url:
             quality: str = typer.Option('best', help='推荐画质：best、worst 或具体高度如 720p；保留全部候选，指定档位缺失不静默降级'),
             media: bool = typer.Option(True, '--media/--no-media', help='默认补齐媒体、字幕、章节等能力；--no-media 只要列表字段，B站能省额度'),
             include_source: bool = typer.Option(False, help='附带上游标准化作品字段（不是账号信息或完整 HTTP 响应）'),
-            action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v', help='额外阶段日志写到 stderr，不改变 JSON 结果')):
+            action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v', help='额外阶段日志写到 stderr，不改变 JSON 结果')):
     """采集作品，默认返回完整能力与字幕正文，不自动下载视频、音频和图片
 
     示例：collect --platform bili --query Claude --limit 5 --quality worst
@@ -213,7 +215,7 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
                    include_source: bool = False,
                    cards: bool = typer.Option(False, '--cards', help='只要列表卡片（标题、作者、链接、封面、点赞），不逐条取详情；小红书和 B站一页省下十几次详情请求，要正文再用 collect --url'),
                    max_pages: Optional[int] = typer.Option(None, '--max-pages', min=1, max=10, help='这次最多翻几页，翻完停在下一页开头，next_cursor 从那里继续'),
-                   action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                   action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """按关键词分页采集作品，末行 type=page 给出 next_cursor
 
     --limit 是本次要多少条，--cursor 是从哪继续，两者独立；has_more=false 表示已到末尾
@@ -274,7 +276,7 @@ def comments_command(source: str = typer.Option(..., help='作品页面链接'),
                      parent: Optional[str] = typer.Option(None, help='主评论 ID，传了就取这条评论的回复'),
                      platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                      non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                     timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
+                     timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
                      format: str = 'jsonl'):
     """取一页评论，支持 B 站、抖音、小红书
 
@@ -298,7 +300,7 @@ def comments_command(source: str = typer.Option(..., help='作品页面链接'),
 def feed_command(cursor: Optional[str] = typer.Option(None, help='上一页返回的 next_cursor'),
                  platform: str = 'dy', profile: str = 'default', data_dir: Optional[str] = None,
                  non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                 timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
+                 timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
                  format: str = 'jsonl'):
     """刷一页首页推荐，支持 B 站、抖音、小红书、知乎
 
@@ -322,7 +324,7 @@ def transcribe_command(file: Optional[str] = typer.Option(None, '--file', help='
                        check_only: bool = typer.Option(False, '--check', help='只检查 stt 服务是否可用'),
                        platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                        non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                       timeout: int = typer.Option(1800, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                       timeout: int = typer.Option(1800, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """把视频转成带时间戳的文字，有平台字幕时直接用字幕
 
     需要 stt 语音转写服务（127.0.0.1:29556）：安装版自带，源码运行时用 vendor/stt 或本机的 stt 命令；模型不随包，--check 会列出缺什么
@@ -375,7 +377,7 @@ def ocr_command(file: Optional[str] = typer.Option(None, '--file', help='本地�
                 check_only: bool = typer.Option(False, '--check', help='只检查当前环境能否识别图片'),
                 platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                 non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                timeout: int = typer.Option(900, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                timeout: int = typer.Option(900, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """识别图文帖图片里的文字，干货写在图里、正文只有一句“见图”时用
 
     直接调用 rapidocr 库，模型每次运行只加载一次，打包版已内置；视频请用 transcribe
@@ -525,6 +527,34 @@ def session_recover(platform: str = typer.Option(...), profile: str = 'default',
         raise typer.Exit(4 if busy else 5)
 
 
+@session.command('status')
+def session_status(data_dir: Optional[str] = None):
+    """列出开着的浏览器：哪个平台、空闲多久、多久后自动关、停在哪"""
+    from mediacrawler_cli.chrome import status
+    root, _, _ = paths(data_dir, 'dy', 'default')
+    typer.echo(json.dumps(status(root), ensure_ascii=False))
+
+
+@session.command('close')
+def session_close(platform: str = typer.Option(...), profile: str = 'default', data_dir: Optional[str] = None):
+    """立即关掉这个平台的浏览器；有命令正在用时返回 PROFILE_BUSY"""
+    from filelock import FileLock, Timeout
+    from mediacrawler_cli import chrome
+    root, directory, base = paths(data_dir, platform, profile)
+    path = chrome.session_path(root, platform, directory.name)
+    state = chrome.read(path)
+    if not state:
+        typer.echo(json.dumps({'closed': False, 'reason': 'not_open'}))
+        return
+    try:
+        with FileLock(str(base) + '.lock', timeout=0):
+            chrome.close(state, path)
+    except Timeout:
+        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile), 'retryable': True}, ensure_ascii=False), err=True)
+        raise typer.Exit(4)
+    typer.echo(json.dumps({'closed': True}))
+
+
 @app.command('clean')
 def clean_command(platform: Optional[str] = None, profile: Optional[str] = None, data_dir: Optional[str] = None):
     """清理空闲工作缓存，保留登录态和导出结果"""
@@ -645,6 +675,9 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == '_worker':
         from mediacrawler_cli.worker import main as worker
         worker(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '_keep':
+        from mediacrawler_cli.chrome import keep
+        keep(sys.argv[2])
     else:
         app()
 

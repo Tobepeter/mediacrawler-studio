@@ -14,6 +14,7 @@ import psutil
 from filelock import FileLock, Timeout
 from mediacrawler_cli.state import paths, atomic_json, identity, alive, stop
 from mediacrawler_cli.cleanup import clean, prune, KEEP_RUNS
+from mediacrawler_cli import chrome
 
 
 class CLIError(Exception):
@@ -84,6 +85,7 @@ def run(request):
             lock.release()
         raise
     run_created = False
+    session_file = None
     process = None
     records = []
     # 没等到分页信息就失败时是“不知道”，不能说成已到末尾
@@ -109,6 +111,15 @@ def run(request):
         if request['action'] == 'download':
             request['download_dir'] = str(destination)
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # 常驻浏览器由这里（而不是 worker）启动：worker 退出时会结束自己的子进程，浏览器和看门进程要活得比一条命令久
+        if chrome.enabled(request) and request['action'] != 'network-check' and not (request['action'] == 'download' and request.get('records')):
+            session_file = chrome.session_path(root, request['platform'], profile.name)
+            try:
+                browser = chrome.ensure(root, request['platform'], profile.name, profile, base)
+            except Exception:
+                raise CLIError('BROWSER_START_FAILED', run_id) from None
+            request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position')}
+            request['cdp']['session'] = str(session_file)
         request_path = run_dir / 'request.json'
         atomic_json(request_path, request)
         command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-m', 'mediacrawler_cli']
@@ -207,6 +218,12 @@ def run(request):
             if process:
                 process.wait(timeout=5)
             base.with_suffix('.json').unlink(missing_ok=True)
+            if session_file:
+                verification = error is not None and error.code in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED')
+                state = chrome.update(session_file, last_active=time.time(), fresh=False, verification=verification)
+                # 停在验证页的不关，留给人手动处理；退出登录要删资料目录，先关浏览器
+                if state and ((request.get('close') and not verification) or request['action'] == 'logout'):
+                    chrome.close(state, session_file)
             if complete and request['action'] == 'logout':
                 shutil.rmtree(profile)
                 for item in items.values():

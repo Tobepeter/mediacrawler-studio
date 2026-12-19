@@ -43,15 +43,59 @@ async def execute(request, emit):
         from desktop.crawler import DesktopCrawler
         from mediacrawler_cli.auth import login
         async with async_playwright() as playwright:
+            cdp = request.get('cdp')
+            attached = {}
+
             async def launch(headless=True):
+                if cdp:
+                    return await attach()
                 return await playwright.chromium.launch_persistent_context(
                     request['profile_dir'], headless=headless,
                     args=['--mute-audio'], timeout=30000, **options(playwright),
                 )
 
+            async def attach():
+                """连上常驻的 Chrome，找回上次用的标签页；第一次就把窗口摆到屏幕角落"""
+                from mediacrawler_cli import chrome
+                browser = await playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{cdp["port"]}', timeout=15000)
+                context = browser.contexts[0]
+                page = None
+                for candidate in context.pages:
+                    session = await context.new_cdp_session(candidate)
+                    target = (await session.send('Target.getTargetInfo'))['targetInfo']['targetId']
+                    if target == cdp.get('target') or (page is None and not cdp.get('target')):
+                        page, attached['target'] = candidate, target
+                    await session.detach()
+                if page is None:
+                    page = await context.new_page()
+                    session = await context.new_cdp_session(page)
+                    attached['target'] = (await session.send('Target.getTargetInfo'))['targetInfo']['targetId']
+                    await session.detach()
+                attached.update(browser=browser, page=page)
+                chrome.update(cdp['session'], target=attached['target'])
+                if cdp.get('fresh'):
+                    await place(chrome.corner(cdp['window']))
+                return context
+
+            async def place(bounds):
+                if not bounds:
+                    return
+                session = await attached['page'].context.new_cdp_session(attached['page'])
+                window = await session.send('Browser.getWindowForTarget')
+                await session.send('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': bounds})
+                await session.detach()
+
+            async def release(context):
+                # 常驻浏览器只断开连接，不关；自己拉起的才关
+                if cdp:
+                    await attached['browser'].close()
+                else:
+                    await context.close()
+
             def create_crawler(context):
-                page = context.pages[0]
-                crawler = DesktopCrawler({**request, '_defer_enrichment': True}, page, emit)
+                page = attached.get('page') or context.pages[0]
+                # 常驻浏览器上次已经停在平台网站上，就不再回首页重开
+                crawler = DesktopCrawler({**request, '_defer_enrichment': True, 'reusePage': bool(cdp)}, page, emit)
                 from mediacrawler_cli.results import CLIResultStore
                 crawler.store = CLIResultStore(request['platform'], request['limit'], emit,
                                                request.get('comments', False), request.get('include_source', False))
@@ -76,15 +120,26 @@ async def execute(request, emit):
                 # 可见窗口只用于显式选择的登录，不把整个采集任务变成有头模式
                 browser_login = (request.get('qr') == 'browser' and not request.get('non_interactive')
                                  and request['action'] != 'status' and not await crawler.check_login())
-                if browser_login:
+                if browser_login and cdp:
+                    # 常驻浏览器本来就有窗口：挪到屏幕中间拿到前台，登录完放回角落
+                    from mediacrawler_cli import chrome
+                    width, height = cdp['window']
+                    await place({'left': 200, 'top': 120, 'width': width, 'height': height})
+                    state = chrome.read(cdp['session']) or {}
+                    chrome.activate((state.get('chrome') or {}).get('pid'))
+                    await login(crawler, request, run_dir)
+                    await place(chrome.corner(cdp['window']))
+                elif browser_login:
                     await context.close()
                     context = await launch(headless=False)
                     if not context.pages:
                         await context.new_page()
                     crawler = create_crawler(context)
                     await crawler.setup()
-                await login(crawler, request, run_dir)
-                if browser_login and request['action'] not in ('login', 'status'):
+                    await login(crawler, request, run_dir)
+                else:
+                    await login(crawler, request, run_dir)
+                if browser_login and not cdp and request['action'] not in ('login', 'status'):
                     # 先关闭可见实例，落盘登录态，再以同一 profile 在后台继续
                     await context.close()
                     context = await launch()
@@ -142,7 +197,7 @@ async def execute(request, emit):
                     return await download_records(request, list(crawler.store.items.values()), emit, crawler)
                 return list(crawler.store.items.values())
             finally:
-                await context.close()
+                await release(context)
     finally:
         beat.cancel()
         await asyncio.gather(beat, return_exceptions=True)

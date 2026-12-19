@@ -1001,6 +1001,7 @@ def run_platform(state, config, platform):
         except Stop as stop:
             if session.failed or not session.reason:
                 session.reason = str(stop)
+    close_browser(session)
     clean = not session.failed and not session.unknown and session.used > 0
     if clean:
         info['failures'] = 0
@@ -1013,6 +1014,13 @@ def run_platform(state, config, platform):
     log('session', platform=platform, session=session.id, budget=session.budget, used=session.used, unknown=session.unknown,
         new_relevant=session.new_relevant, processed=session.processed, exhausted=session.exhausted, pending=session.pending,
         reason=session.reason, clean=clean)
+
+
+def close_browser(session):
+    """一轮结束像人一样关掉浏览器；停在验证页的留着，给人手动处理，看门进程过一阵也会关"""
+    if session.failed in RISK:
+        return
+    run_cli(['session', 'close', '--platform', session.platform], 60)
 
 
 def schedule_next(info, config):
