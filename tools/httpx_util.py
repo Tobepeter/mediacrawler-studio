@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import httpx
 import config
+from tools.browser_transport import transport_for
 
 
 def make_async_client(**kwargs) -> httpx.AsyncClient:
@@ -10,4 +11,8 @@ def make_async_client(**kwargs) -> httpx.AsyncClient:
     仅在使用企业代理、Burp、mitmproxy 等中间人代理时才需将其设为 True。
     """
     kwargs.setdefault("verify", not getattr(config, "DISABLE_SSL_VERIFY", False))
+    # 绑定了平台页面时，平台接口改由页面里的 fetch 发出，见 tools/browser_transport.py
+    transport = transport_for(kwargs)
+    if transport is not None:
+        kwargs["transport"] = transport
     return httpx.AsyncClient(**kwargs)

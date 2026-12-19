@@ -16,6 +16,7 @@ from desktop.xhs_paging import author_url as xhs_author_url
 from desktop.zhihu_paging import track_raw
 from desktop.comments import CommentCollector
 from desktop.page_context import PageContext
+from tools.browser_transport import use_browser
 from desktop.native_platforms import create_native
 from desktop.extra_platforms import ExtraCollector
 from var import crawler_type_var, source_keyword_var, request_keyword_var
@@ -73,6 +74,8 @@ class DesktopCrawler:
                 await wait_turn(self.platform, reporter(self.emit))
             await self.page.goto(self.crawler.index_url, wait_until="domcontentloaded", timeout=15000)
         self.emit('timing', stage='page-ready', milliseconds=round((perf_counter() - started) * 1000), reused=bool(reusable))
+        # 平台接口从这个页面里发出，身份、Cookie、网络特征都是浏览器自己的
+        use_browser(self.page)
         self.client = await getattr(self.crawler, create)(None)
         setattr(self.crawler, attr, self.client)
         if "max_wait" in self.request:
