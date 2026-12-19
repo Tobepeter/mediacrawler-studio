@@ -238,6 +238,10 @@ def main(path):
         emit('usage', **pacing_usage())
         emit('complete', items=items)
     except Exception as error:
+        if os.environ.get('MEDIACRAWLER_TRACE_ERRORS'):
+            # 调试用：完整堆栈写到 stderr，可能带链接参数，不要贴到公开地方
+            import traceback
+            traceback.print_exc()
         emit('usage', **pacing_usage())
         from desktop.paging import CreatorError
         code = error.code if isinstance(error, CreatorError) else str(error)

@@ -291,6 +291,7 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
                    include_source: bool = False,
                    cards: bool = typer.Option(False, '--cards', help='只要列表卡片（标题、作者、链接、封面、点赞），不逐条取详情；小红书和 B站一页省下十几次详情请求，要正文再用 collect --url'),
                    max_pages: Optional[int] = typer.Option(None, '--max-pages', min=1, max=10, help='这次最多翻几页，翻完停在下一页开头，next_cursor 从那里继续'),
+                   browse: str = typer.Option('api', '--browse', help='api 直接取接口（默认）；human 像人一样在页面里搜：打字回车、慢慢往下滑，数据从页面自己加载的结果里读，目前只有抖音'),
                    action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """按关键词分页采集作品，末行 type=page 给出 next_cursor
 
@@ -303,6 +304,10 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
         raise typer.BadParameter('--quality 使用 best、worst 或如 720p')
     if not (query or '').strip() and not cursor:
         raise typer.BadParameter('需要 --query 或 --cursor')
+    if browse not in ('api', 'human'):
+        raise typer.BadParameter('--browse 是 api 或 human')
+    if browse == 'human' and (platform != 'dy' or headless):
+        raise typer.BadParameter('--browse human 目前只支持抖音，并且要有窗口（不能加 --headless）')
     options = dict(locals())
     options['query'] = (query or '').strip()
     options['listCards'] = options['cardsOnly'] = options.pop('cards')

@@ -164,6 +164,8 @@ mediacrawler ocr --input results.json --auto
 - `--headless` 或 `MEDIACRAWLER_HEADLESS=1` 改用无头浏览器，只给没有显示器的环境用：无头浏览器的身份带 `HeadlessChrome`，请求又从浏览器发出，平台一眼能看出来
 - 遇到验证：命令立即退出并返回错误码，不重试；窗口停在验证页，程序不碰验证
 
+**拟人搜索** `search --platform dy --browse human`（目前只有抖音，默认关）：在页面的搜索框里点一下、一个字一个字打关键词、回车；结果出来后一次滑几百像素、停一停、偶尔往回滑，滑到底页面自己加载下一页就停。数据从页面自己发出的搜索接口响应里读（`desktop/dy_browse.py`），不额外发请求。回车和每次滑出新的一页各算一个访问动作，照常经节流排队。游标只记关键词和滑到第几页：续页时页面还停在这个搜索结果上就接着滑，已经离开就重新搜。带筛选（排序、发布时间）时照常走接口。页面上弹出滑块或接口说要验证就立即停，返回 `SEARCH_VERIFICATION_REQUIRED`，窗口留在验证页。调试时 `MEDIACRAWLER_TRACE_ERRORS=1` 把 worker 的完整堆栈写到 stderr
+
 ## 数据目录与并行
 
 默认 macOS `~/Library/Application Support/mediacrawler`，Linux `~/.local/share/mediacrawler`（遵循 XDG），Windows `%LOCALAPPDATA%/mediacrawler`

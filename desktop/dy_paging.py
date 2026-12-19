@@ -193,6 +193,15 @@ async def collect_search(runner, query, cursor=None, options=None):
             if key in runner.store.items:
                 runner.dy_details[key] = item
 
+    if runner.request.get('browse') == 'human' or state.get('h'):
+        # 拟人浏览只走综合排序、不限时间，和在搜索框里直接回车一样；带了筛选就照常走接口
+        if not any(getattr(value, "value", value) for value in (options or {}).values()):
+            from desktop.dy_browse import human_search
+            await human_search(runner, query, cursor, save)
+            return
+        if state.get('h'):
+            raise invalid_cursor()
+        runner.emit('log', level='info', event='browse-skipped', detail={'reason': 'filters'})
     # 自动模式一批只取一页，不在一次采集里连翻两页
     await walk(runner, fetch, save, publish, offset, state.get('s', 0), max_pages=SEARCH_MAX_REQUESTS, one_page=bool(runner.request.get('auto')), **LABEL)
 
