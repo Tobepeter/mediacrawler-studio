@@ -77,6 +77,9 @@ EARLY_SESSIONS = 8
 # 整理：每轮每类最多几条；给整理留的预算；失败后多久再试，一共试三次
 PROCESS_PER_SESSION, PROCESS_RESERVE, REFRESH_PER_SESSION = 6, 4, 2
 RETRY_DELAYS, MAX_TRIES = [1800, 7200], 3
+# 词库：同一个词同一平台 30 天内基本不重搜；收获好的 7 天后三成概率回头再搜一次；搜过 3 次都没收获的淘汰
+REPEAT_DAYS, REVISIT_DAYS, REVISIT_CHANCE, REVISIT_GAIN = 30, 7, 0.3, 5
+KEYWORDS_PER_TOPIC, BANK_MAX, DEAD_AFTER = 4, 400, 3
 
 DEFAULT_CONFIG = {
     'platforms': ['dy', 'xhs', 'bili'],
@@ -86,8 +89,9 @@ DEFAULT_CONFIG = {
     'transcribe_without_subtitles': 2,
     # core_terms：必须命中其一才算相关（不写就取每个关键词的第一个词）；exclude_terms：命中就不要
     'topics': [
+        # facets：和核心词组合成种子词的侧面（地点、季节、玩法……）；之后从相关作品的标题和话题标签里长新词
         {'name': '大理旅行', 'keywords': ['大理 12月 攻略', '大理 住宿 推荐', '洱海 骑行 路线'], 'platforms': ['dy', 'xhs', 'bili'],
-         'exclude_terms': ['大理石']},
+         'exclude_terms': ['大理石'], 'facets': ['古城', '喜洲', '双廊', '苍山', '民宿', '美食', '冬天', '拍照', '自驾', '避坑']},
         {'name': '露营入门', 'keywords': ['露营 新手 装备清单', '冬季露营 保暖'], 'platforms': ['dy', 'xhs', 'bili']},
     ],
 }
@@ -323,6 +327,8 @@ def validate_state(state):
     for record_id, meta in state['items'].items():
         if not isinstance(meta, dict) or not isinstance(meta.get('folder'), str):
             raise ValueError(f'作品 {record_id} 的状态不对')
+    if not isinstance(state.get('keywords', {}), dict):
+        raise ValueError('keywords 类型不对')
     return state
 
 
@@ -445,6 +451,109 @@ def pick_weighted(candidates, count):
     return chosen
 
 
+# ---------- 词库 ----------
+
+SPLIT = re.compile(r'[\s，,。.!！?？|｜【】\[\]()（）<>《》~～、:：;；·…"“”\'#@/\\+＋\-—_=]+')
+
+
+def compact(word):
+    return normalize(word).replace(' ', '')
+
+
+def bank(state, topic):
+    """这个题目的词库；配置里的关键词和“核心词 + 侧面”是种子，缺了就补上"""
+    words = state.setdefault('keywords', {}).setdefault(topic['name'], {})
+    core, _ = topic_terms(topic)
+    seeds = list(topic.get('keywords') or [topic['name']])
+    for facet in topic.get('facets') or []:
+        seeds += [f'{term} {facet}' for term in sorted(core) if compact(facet) not in compact(term)]
+    for seed in seeds:
+        words.setdefault(seed, {'source': 'seed', 'added': now(), 'last': {}, 'stats': {}})
+    return words
+
+
+def grow(state, topic, record):
+    """从相关作品的话题标签和标题里长新词：必须含核心词、不含排除词，不和已有的词重复"""
+    core, _ = topic_terms(topic)
+    words = bank(state, topic)
+    known = {compact(word) for word in words}
+    text = f'{record.get("title") or ""} {record.get("text") or ""}'
+    tags = [tag.replace('[话题]', '') for tag in re.findall(r'#([^#\s\[\]【】]{2,15})', text)]
+    pieces = SPLIT.split(normalize(record.get('title') or ''))
+    added = []
+    for word, source in [(tag, 'tag') for tag in tags] + [(piece, 'title') for piece in pieces]:
+        word = searchable(word)
+        key = compact(word)
+        limit = 12 if source == 'tag' else 10
+        if not word or not 3 <= len(key) <= limit or key in known or not any(term in key and len(key) > len(term) + 1 for term in core):
+            continue
+        if any(compact(term) in key for term in topic.get('exclude_terms') or []):
+            continue
+        words[word] = {'source': source, 'added': now(), 'last': {}, 'stats': {}}
+        known.add(key)
+        added.append(word)
+    if len(words) > BANK_MAX:
+        # 先丢淘汰的，再丢最早长出来、一次没搜过的
+        for word in sorted(words, key=lambda w: (not dead(words[w]), words[w]['source'] == 'seed', bool(words[w]['last']), words[w]['added'])):
+            if len(words) <= BANK_MAX:
+                break
+            if words[word]['source'] != 'seed':
+                del words[word]
+    return added
+
+
+CHATTY = re.compile(r'[我你他她咱吗吧呢啊呀哦哈嘛啦了]|真的|竟然|居然|千万|一定要|不要|别再|谁说|原来')
+
+
+def searchable(word):
+    """标题片段变成像人会搜的词：去掉表情和符号、开头的“5天4晚”“2h”这类，口语句子不要"""
+    word = ''.join(ch for ch in normalize(word) if ch.isalnum() or ch == ' ').strip()
+    word = re.sub(r'^(?:[0-9一二三四五六七八九十两百千]+[天晚日夜h小时分钟个次条月号件款种家元块岁人周年期w]?)+', '', word).strip()
+    word = re.sub(r'^[的之在去和跟]+', '', word).strip()
+    if not word or CHATTY.search(word):
+        return ''
+    return word
+
+
+def dead(entry):
+    searches = sum(stat[0] for stat in entry['stats'].values())
+    return searches >= DEAD_AFTER and not sum(stat[1] for stat in entry['stats'].values())
+
+
+def pick_keywords(state, topic, platform, count=KEYWORDS_PER_TOPIC):
+    """挑这一轮要搜的词：这个平台 30 天内没搜过的优先，刚长出来、哪儿都没搜过的更优先；收获好的 7 天后偶尔回头"""
+    words = bank(state, topic)
+    candidates = []
+    for word, entry in words.items():
+        if dead(entry):
+            continue
+        last = entry['last'].get(platform)
+        searches, gain = entry['stats'].get(platform, [0, 0])
+        if last is None or now() - last >= REPEAT_DAYS * DAY:
+            weight = 1 if entry['source'] == 'seed' else 2
+            candidates.append((word, weight * (1.5 if not entry['last'] else 1)))
+        elif now() - last >= REVISIT_DAYS * DAY and searches and gain / searches >= REVISIT_GAIN and random.random() < REVISIT_CHANCE:
+            candidates.append((word, 1))
+    if not candidates:
+        # 都搜过了：挑最久没在这个平台搜的，宁可重复也不空转
+        alive = [w for w, e in words.items() if not dead(e)] or list(words)
+        return sorted(alive, key=lambda w: words[w]['last'].get(platform, 0))[:count]
+    chosen = []
+    while candidates and len(chosen) < count:
+        index = random.choices(range(len(candidates)), [w for _, w in candidates])[0]
+        chosen.append(candidates.pop(index)[0])
+    return chosen
+
+
+def searched(state, topic, platform, word, gained):
+    entry = bank(state, topic).get(word)
+    if entry is None:
+        return
+    entry['last'][platform] = now()
+    searches, gain = entry['stats'].get(platform, [0, 0])
+    entry['stats'][platform] = [searches + 1, gain + gained]
+
+
 # ---------- 归档 ----------
 
 def item_folder(topic, record):
@@ -505,6 +614,10 @@ def archive(state, topic, keyword, record, relevance, source='search', full=Fals
     folder.mkdir(parents=True, exist_ok=True)
     save_json(folder / 'item.json', saved)
     write_body(folder, saved, meta)
+    if relevance >= OPEN:
+        added = grow(state, topic, saved)
+        if added:
+            log('grow', topic=topic['name'], words=added)
     return meta, fresh
 
 
@@ -974,7 +1087,7 @@ def run_platform(state, config, platform):
     adjust_budget(info)
     budget = min(info['budget'], left_today, info['calibration_left'] if calibrating else math.inf)
     session = Session(state, config, platform, int(budget), calibrating)
-    keywords = [(topic, keyword) for topic in topics for keyword in (topic.get('keywords') or [topic['name']])]
+    keywords = [(topic, keyword) for topic in topics for keyword in pick_keywords(state, topic, platform)]
     random.shuffle(keywords)
     try:
         if random.random() < FEED_FIRST:
@@ -983,12 +1096,15 @@ def run_platform(state, config, platform):
         for index, (topic, keyword) in enumerate(keywords):
             if index:
                 pause()
+            before = session.new_relevant
             try:
                 search_keyword(session, topic, keyword)
             except Stop:
                 # 预算在还有词没搜时用完，说明需求还在，可以作为加预算的依据
                 session.pending = session.exhausted and index < len(keywords) - 1
                 raise
+            finally:
+                searched(state, topic, platform, keyword, session.new_relevant - before)
             if random.random() < FEED_AGAIN:
                 pause(short=True)
                 scroll_feed(session, topics)
@@ -1137,7 +1253,10 @@ def write_reports(state, config):
     lines += ['', 'U 是访问动作：经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1；下载图片视频走 CDN，不算', '', '## 题目', '']
     for topic in config.get('topics', []):
         count = sum(1 for meta in items.values() if topic['name'] in meta.get('topics', []))
-        lines.append(f'- [{topic["name"]}]({safe_name(topic["name"], 40)}/索引.md)：{count} 条')
+        words = bank(state, topic)
+        grown = sum(1 for e in words.values() if e['source'] != 'seed')
+        fresh = sum(1 for e in words.values() if not e['last'])
+        lines.append(f'- [{topic["name"]}]({safe_name(topic["name"], 40)}/索引.md)：{count} 条 · 词库 {len(words)} 个（长出来的 {grown}，还没搜过的 {fresh}）')
     lines += ['', '## 需要留意的事', '']
     incidents = state['incidents'][-10:]
     lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}' for i in reversed(incidents)] or ['- 暂时没有']

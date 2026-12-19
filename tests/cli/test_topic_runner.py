@@ -643,3 +643,78 @@ def test_round_ends_by_closing_browser_unless_verification_is_showing(runner, mo
     fake_cli(runner, monkeypatch, lambda args: ('', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
     runner.run_platform(state, CONFIG, 'dy')
     assert runner.closes == []  # 停在验证页，留给人处理
+
+
+TRAVEL = {'name': '大理旅行', 'keywords': ['大理 12月 攻略', '洱海 骑行 路线'], 'exclude_terms': ['大理石'], 'facets': ['喜洲', '民宿']}
+
+
+def test_bank_seeds_from_keywords_and_facets(runner):
+    state = runner.fresh_state()
+    words = runner.bank(state, TRAVEL)
+    assert {'大理 12月 攻略', '洱海 骑行 路线', '大理 喜洲', '洱海 喜洲', '大理 民宿', '洱海 民宿'} == set(words)
+    assert all(e['source'] == 'seed' for e in words.values())
+
+
+def test_grow_takes_on_topic_tags_and_title_pieces_only(runner):
+    state = runner.fresh_state()
+    record = {'title': '2h大理洱海骑行路线｜每一张都是壁纸', 'text': '超好看 #洱海环海公路 #旅行大玩家 #大理石材 #大理[话题]#'}
+    added = runner.grow(state, TRAVEL, record)
+    assert '洱海环海公路' in added and '大理洱海骑行路线' in added
+    assert not any('旅行大玩家' in w or '大理石' in w or w == '大理' for w in added)  # 没核心词、命中排除词、太短都不要
+    assert runner.grow(state, TRAVEL, record) == []  # 已有的不重复
+
+
+def test_pick_keywords_avoids_recent_repeats_and_drops_dead_words(runner, monkeypatch):
+    state = runner.fresh_state()
+    words = runner.bank(state, TRAVEL)
+    for word in words:
+        runner.searched(state, TRAVEL, 'xhs', word, 1)
+    runner.grow(state, TRAVEL, {'title': '喜洲古镇早餐', 'text': '#大理喜洲古镇'})
+    picked = runner.pick_keywords(state, TRAVEL, 'xhs')
+    assert picked == ['大理喜洲古镇']  # 别的 30 天内都搜过
+    assert '大理 喜洲' in runner.pick_keywords(state, TRAVEL, 'dy', count=10)  # 换个平台照常搜
+    runner.clock_state['t'] += 31 * runner.DAY
+    assert len(runner.pick_keywords(state, TRAVEL, 'xhs', count=10)) == 7
+    # 搜了 3 次都没收获的淘汰
+    for _ in range(3):
+        runner.searched(state, TRAVEL, 'bili', '大理 民宿', 0)
+    words['大理 民宿']['stats'].pop('xhs')
+    assert '大理 民宿' not in runner.pick_keywords(state, TRAVEL, 'xhs', count=10)
+
+
+def test_pick_keywords_revisits_good_words_and_never_comes_back_empty(runner, monkeypatch):
+    state = runner.fresh_state()
+    topic = {'name': 't', 'keywords': ['露营 装备', '露营 帐篷']}
+    runner.searched(state, topic, 'xhs', '露营 装备', 8)
+    runner.searched(state, topic, 'xhs', '露营 帐篷', 1)
+    runner.clock_state['t'] += 8 * runner.DAY
+    monkeypatch.setattr(runner.random, 'random', lambda: 0.1)
+    assert runner.pick_keywords(state, topic, 'xhs') == ['露营 装备']  # 收获好的回头，差的不回头
+    monkeypatch.setattr(runner.random, 'random', lambda: 0.9)
+    assert set(runner.pick_keywords(state, topic, 'xhs')) == {'露营 装备', '露营 帐篷'}  # 没得挑时挑最久没搜的
+
+
+def test_session_searches_from_bank_and_records_gain(runner, monkeypatch):
+    state = runner.fresh_state()
+    config = {**CONFIG, 'topics': [{**CONFIG['topics'][0], 'facets': ['民宿']}]}
+    queried = []
+
+    def respond(args):
+        if args[0] == 'search' and '--query' in args:
+            queried.append(args[args.index('--query') + 1])
+        return page([card(len(queried) * 10 + 1)]), None
+    fake_cli(runner, monkeypatch, respond)
+    monkeypatch.setattr(runner, 'FEED_FIRST', 0)
+    monkeypatch.setattr(runner, 'FEED_AGAIN', 0)
+    runner.run_platform(state, config, 'dy')
+    words = state['keywords'][config['topics'][0]['name']]
+    assert queried and all(word in words for word in queried)
+    assert all(words[word]['last'].get('dy') == runner.now() for word in queried)
+
+
+def test_searchable_strips_counts_emoji_and_chatty_phrases(runner):
+    assert runner.searchable('5天4晚冬日漫游大理') == '冬日漫游大理'
+    assert runner.searchable('12月的大理洱海两条路线') == '大理洱海两条路线'
+    assert runner.searchable('10件私藏露营好物') == '私藏露营好物'
+    assert runner.searchable('❄️大雪中的冬日露营') == '大雪中的冬日露营'
+    assert runner.searchable('我爱上冬天的大理') == '' and runner.searchable('大理真的值得去吗') == ''
