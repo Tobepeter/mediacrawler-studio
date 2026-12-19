@@ -457,6 +457,19 @@ def test_process_retries_failures_later_then_gives_up(runner, monkeypatch):
     assert (Path(state['items']['dy:1']['folder']) / '文字稿.md').exists()
 
 
+def test_video_without_audio_track_is_skipped_not_a_failure(runner, monkeypatch):
+    state = runner.fresh_state()
+    runner.archive(state, CONFIG['topics'][0], 'k', {**card(1), 'subtitles': {'status': 'available'}}, 9)
+    calls = fake_cli(runner, monkeypatch, lambda args: (json.dumps({'id': 'dy:1', 'code': 'no_audio'}), None), used=0)
+    session = runner.Session(state, CONFIG, 'dy', 24)
+    runner.process(session)
+    info = runner.platform_state(state, 'dy')
+    assert not session.failed and info['failures'] == 0 and info['paused_until'] <= runner.now()
+    runner.clock_state['t'] += runner.DAY + 1
+    runner.process(runner.Session(state, CONFIG, 'dy', 24))
+    assert len(calls) == 1 and state['items']['dy:1']['tries'] == runner.MAX_TRIES
+
+
 def test_process_stopped_midway_only_charges_attempted_items(runner, monkeypatch):
     state = runner.fresh_state()
     for index in (1, 2, 3):

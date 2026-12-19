@@ -53,7 +53,7 @@ LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
 AUTH = 'AUTH_REQUIRED'
 ENDED = {'BUDGET_EXHAUSTED', 'DEADLINE_REACHED'}  # 预算或时间到了，正常收尾
 # 逐条结果里这些只是这一条没成，不影响这一轮
-SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'audio_unavailable', 'unsupported', 'no_text', 'no_images', 'video'}
+SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'no_audio', 'audio_unavailable', 'unsupported', 'no_text', 'no_images', 'video'}
 
 # 每轮预算（U）：起点、下限、单轮硬上限、每次加多少、24 小时硬上限
 BUDGET_START = {'dy': 24, 'xhs': 24, 'bili': 64}
@@ -896,7 +896,8 @@ def process(session):
                 failure = next((row.get('code') for row in rows if row['id'] == record['id']), None)
                 if failure in ('unavailable', 'expired'):
                     meta['detail'] = False  # 媒体地址缺了或过期，下次先重新点开补全
-                meta['tries'] = meta.get('tries', 0) + 1
+                # 视频本身没有音轨，再试也一样，直接不再转写
+                meta['tries'] = MAX_TRIES if failure == 'no_audio' else meta.get('tries', 0) + 1
                 meta['next_try'] = now() + RETRY_DELAYS[min(meta['tries'], len(RETRY_DELAYS)) - 1]
         log(kind, platform=session.platform, session=session.id, asked=len(chosen), done=len(done))
         if stop:
