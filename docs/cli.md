@@ -147,12 +147,10 @@ mediacrawler ocr --input results.json --auto
 
 ## Agent 技能
 
-`docs/skill.md` 是配套的技能文档（SKILL.md 格式），讲怎么用这套命令做多平台专题调研：额度怎么算、采集和补文字补图的流程、成稿的写法要求。只在这里维护一份，打包时作为数据文件带进 CLI
+技能分两层，照 seek 的做法：
 
-```bash
-mediacrawler skill                                            # 输出到 stdout
-mediacrawler skill --output ~/.claude/skills/mediacrawler/SKILL.md
-```
+- **引导技能**：`mediacrawler skill install` 写到 `~/.agents/skills/mediacrawler/SKILL.md`（Codex 等直接读这里），再给 Claude Code 链接 `~/.claude/skills/mediacrawler`。正文只有一句“先运行 `mediacrawler skill show`”，靠开头的 description 写清触发场景（多平台调研、看定时检索、现在跑一轮、加专题）。带 `<!-- mediacrawler-skill -->` 标记，别人的同名技能不覆盖；`skill remove` 只删自己装的。桌面端「安装命令」会顺带装
+- **完整用法**：`docs/skill.md`，`mediacrawler skill show` 输出（不带子命令的 `skill` 和 `--output` 照旧可用）。只在这里维护一份，打包时带进 CLI，应用更新后用法跟着更新，引导技能不用重装
 
 改了命令行为时同步改这份文档
 
@@ -224,7 +222,7 @@ npm run build:desktop           # 先构建运行时，再构建前端和桌面�
 - OCR 可拆：构建环境里装了 rapidocr 才收进包，没装打出来的包不带 OCR，`ocr --check` 和桌面设置会说明
 - 首次运行分发版：`mediacrawler install-browser` 下载对应 Chromium；缺失时可使用已安装的 Chrome 程序（独立 profile），或用 `MEDIACRAWLER_BROWSER_EXECUTABLE` 指定程序路径；`mediacrawler doctor` 本地验证运行时
 - Electron：`dist/desktop/`，包含前端、`Resources/mediacrawler`（运行时）和可选的 `Resources/stt`，桌面使用 Electron 自带 Chromium；附带 CLI 仍使用自己的浏览器/profile
-- macOS 设置提供可选「安装命令 / 移除命令」，使用 `/usr/local/bin/mediacrawler` 软链接指向当前应用内 CLI，成功或失败均有通知；开发模式禁用、无 CLI 发布版隐藏，其他系统暂不支持。不会自动修改 shell 配置、提权或覆盖同名命令，移除保留 CLI 本体与登录数据
+- macOS 设置提供可选「安装命令 / 移除命令」：`~/.local/bin/mediacrawler` 软链接指向当前应用内 CLI（不需要管理员权限，应用更新后命令跟着更新），同时运行 `mediacrawler skill install` 装好引导技能；成功或失败均有通知；开发模式禁用、无 CLI 发布版隐藏，其他系统暂不支持。不会自动修改 shell 配置、提权或覆盖同名命令和别人的同名技能，移除时一起移除技能，保留 CLI 本体与登录数据
 - `build/`、`dist/` 均忽略提交，开发仍用 `npm run dev` 热更新
 - 当前构建本机系统和架构，不进行跨平台构建；macOS 分发签名/公证尚未配置
 - 本机观察到新生成冻结包首次原生依赖加载较慢（约 1–2 分钟），后续检查约 2–4 秒；首次使用可先运行 doctor，源码版扫码调试不受这次冻结包冷启动耗时影响

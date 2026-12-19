@@ -82,3 +82,22 @@ test('重复点击串行化，错误返回可翻译的状态码', async (t) => {
   assert.equal((await cli.change('remove')).code, 'permission')
   assert.equal(cli.busy, false)
 })
+
+test('安装命令时顺带装技能，移除时一起移除', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'studio-skill-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const skillHome = path.join(root, 'skills', 'mediacrawler')
+  const cli = await fixture(t, { skillHome })
+  // 假 CLI：skill install 写带标记的引导技能，skill remove 删掉
+  await writeFile(
+    cli.target,
+    `#!/bin/sh\nif [ "$2" = install ]; then mkdir -p '${skillHome}' && echo '<!-- mediacrawler-skill -->' > '${skillHome}/SKILL.md'; else rm -rf '${skillHome}'; fi\n`,
+  )
+  const installed = await cli.change('install')
+  assert.equal(installed.state.installed, true)
+  assert.equal(installed.state.skill, true)
+  const removed = await cli.change('remove')
+  assert.equal(removed.state.installed, false)
+  assert.equal(removed.state.skill, false)
+  await assert.rejects(lstat(skillHome))
+})

@@ -2,27 +2,55 @@ import {
   access,
   lstat,
   mkdir,
+  readFile,
   readlink,
   stat,
   symlink,
   unlink,
 } from 'node:fs/promises'
 import { constants } from 'node:fs'
+import { execFile } from 'node:child_process'
+import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 
-// macOS 命令入口，只管理指向当前应用的软链接
+const run = promisify(execFile)
+
+// macOS 命令入口：~/.local/bin 下指向当前应用的软链接，不需要管理员权限；
+// 同一个按钮顺带装好引导技能（mediacrawler skill install），完整用法由命令自己输出，跟着应用版本走
 export class CliInstall {
   constructor({
     packaged,
     resources,
     platform = process.platform,
-    directory = '/usr/local/bin',
+    directory = path.join(os.homedir(), '.local', 'bin'),
+    skillHome = path.join(os.homedir(), '.agents', 'skills', 'mediacrawler'),
   }) {
     this.packaged = packaged
     this.platform = platform
     this.target = path.join(resources, 'mediacrawler', 'mediacrawler')
     this.link = path.join(directory, 'mediacrawler')
+    this.skillFile = path.join(skillHome, 'SKILL.md')
     this.busy = false
+  }
+
+  async skillInstalled() {
+    try {
+      return (await readFile(this.skillFile, 'utf8')).includes(
+        '<!-- mediacrawler-skill -->',
+      )
+    } catch {
+      return false
+    }
+  }
+
+  async skill(action) {
+    // 技能装不上不影响命令本身，状态里会显示
+    try {
+      await run(this.target, ['skill', action], { timeout: 60000 })
+    } catch {
+      // 忽略
+    }
   }
 
   async status() {
@@ -62,6 +90,7 @@ export class CliInstall {
       available,
       installed,
       conflict,
+      skill: installed && (await this.skillInstalled()),
       path: this.link,
     }
   }
@@ -80,7 +109,11 @@ export class CliInstall {
         // 不使用覆盖/强制选项，保留其他来源的同名命令
         await symlink(this.target, this.link)
       }
-      if (action === 'remove' && state.installed) await unlink(this.link)
+      if (action === 'install') await this.skill('install')
+      if (action === 'remove' && state.installed) {
+        await this.skill('remove')
+        await unlink(this.link)
+      }
       return { ok: true, state: await this.status() }
     } catch (error) {
       const code = ['EACCES', 'EPERM', 'EROFS'].includes(error.code)

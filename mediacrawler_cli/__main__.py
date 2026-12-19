@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 import tempfile
@@ -37,14 +38,47 @@ def skill_path():
     return root / 'docs' / 'skill.md'
 
 
-@app.command('skill')
-def skill_command(output: Optional[str] = typer.Option(None, '--output', help='写到这个文件，比如 ~/.claude/skills/mediacrawler/SKILL.md；不传就输出到 stdout')):
-    """输出配套的 Agent 技能文档（SKILL.md 格式），讲怎么用这套命令做多平台专题调研
+skill = typer.Typer(help='配套的 Agent 技能：install 装一个引导技能，show 输出完整用法')
+app.add_typer(skill, name='skill')
+SKILL_MARK = '<!-- mediacrawler-skill -->'
+SKILL_BOOT = """---
+name: mediacrawler
+description: 用 mediacrawler 命令从抖音、小红书、B 站等平台采集真实用户内容，整理成专题文档（旅行攻略、选购对比、经验整理），也管本机的定时检索。需要多平台一手评价、价格、避坑、图片视频，或用户问定时检索怎么样、要现在跑一轮、加一个专题时使用
+---
+{mark}
 
-    skill > SKILL.md
+# mediacrawler 多平台采集
 
-    skill --output ~/.claude/skills/mediacrawler/SKILL.md
-    """
+**每个会话第一次用之前，先运行 `mediacrawler skill show` 读完整用法**（先问收多少、两种用法、节流、遇到验证怎么办、定时检索），再动手；参数看 `mediacrawler <命令> --help`
+"""
+
+
+def skill_home():
+    return Path.home() / '.agents' / 'skills' / 'mediacrawler'
+
+
+def skill_links():
+    """各家 agent 找技能的位置；~/.agents/skills 本身就是 Codex 等读的位置"""
+    return [Path.home() / '.claude' / 'skills' / 'mediacrawler']
+
+
+def ours(path):
+    try:
+        return SKILL_MARK in (path / 'SKILL.md').read_text(encoding='utf-8')
+    except OSError:
+        return False
+
+
+@skill.callback(invoke_without_command=True)
+def skill_default(context: typer.Context, output: Optional[str] = typer.Option(None, '--output', help='兼容旧用法：把完整用法写到这个文件')):
+    """不带子命令时输出完整用法，同 skill show"""
+    if context.invoked_subcommand is None:
+        skill_show(output)
+
+
+@skill.command('show')
+def skill_show(output: Optional[str] = typer.Option(None, '--output', help='写到这个文件；不传就输出到 stdout')):
+    """输出完整用法：怎么用这套命令做多平台采集和专题调研，跟着应用版本走"""
     source = skill_path()
     if not source.is_file():
         typer.echo(json.dumps({'code': 'SKILL_MISSING', 'message': '找不到技能文档，请从源码仓库或打包版运行', 'retryable': False}, ensure_ascii=False), err=True)
@@ -57,6 +91,48 @@ def skill_command(output: Optional[str] = typer.Option(None, '--output', help='�
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding='utf-8')
     typer.echo(str(target), err=True)
+
+
+@skill.command('install')
+def skill_install():
+    """装引导技能到 ~/.agents/skills/mediacrawler，并给 Claude Code 链接一份；别人的同名技能不覆盖"""
+    home = skill_home()
+    if home.exists() and not ours(home):
+        typer.echo(json.dumps({'code': 'SKILL_CONFLICT', 'message': f'{home} 已有别的同名技能，未作更改', 'retryable': False}, ensure_ascii=False), err=True)
+        raise typer.Exit(5)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / 'SKILL.md').write_text(SKILL_BOOT.format(mark=SKILL_MARK), encoding='utf-8')
+    linked, skipped = [], []
+    for link in skill_links():
+        if link.is_symlink() and link.resolve() == home.resolve():
+            linked.append(str(link))
+            continue
+        if link.exists() or link.is_symlink():
+            skipped.append(str(link))  # 已有别的东西，不动
+            continue
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(os.path.relpath(home, link.parent))
+        linked.append(str(link))
+    typer.echo(json.dumps({'installed': str(home), 'linked': linked, 'skipped': skipped}, ensure_ascii=False))
+
+
+@skill.command('remove')
+def skill_remove():
+    """移除引导技能和链接；只删自己装的"""
+    home = skill_home()
+    removed = []
+    for link in skill_links():
+        if link.is_symlink() and link.resolve() == home.resolve():
+            link.unlink()
+            removed.append(str(link))
+    if ours(home):
+        (home / 'SKILL.md').unlink()
+        try:
+            home.rmdir()
+        except OSError:
+            pass
+        removed.append(str(home))
+    typer.echo(json.dumps({'removed': removed}, ensure_ascii=False))
 
 
 # 排队太久宁可立刻报错，调用方按 retry_after 决定等不等，比闷头卡住好

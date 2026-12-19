@@ -345,3 +345,32 @@ def test_unwritable_data_dir_is_a_structured_error(tmp_path):
     blocked.write_text('')
     with pytest.raises(CLIError, match='STORAGE_ERROR'):
         run(request(blocked))
+
+
+def test_skill_install_writes_bootstrap_links_claude_and_removes_only_its_own(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from mediacrawler_cli.__main__ import app
+    monkeypatch.setenv('HOME', str(tmp_path))
+    result = CliRunner().invoke(app, ['skill', 'install'])
+    assert result.exit_code == 0, result.output
+    home = tmp_path / '.agents' / 'skills' / 'mediacrawler'
+    text = (home / 'SKILL.md').read_text(encoding='utf-8')
+    assert text.startswith('---\nname: mediacrawler\n') and 'mediacrawler skill show' in text
+    link = tmp_path / '.claude' / 'skills' / 'mediacrawler'
+    assert link.is_symlink() and link.resolve() == home.resolve() and not os.path.isabs(os.readlink(link))
+    assert CliRunner().invoke(app, ['skill', 'install']).exit_code == 0  # 重复装没事
+    assert CliRunner().invoke(app, ['skill', 'remove']).exit_code == 0
+    assert not link.exists() and not home.exists()
+
+
+def test_skill_install_leaves_someone_elses_skill_alone(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from mediacrawler_cli.__main__ import app
+    monkeypatch.setenv('HOME', str(tmp_path))
+    home = tmp_path / '.agents' / 'skills' / 'mediacrawler'
+    home.mkdir(parents=True)
+    (home / 'SKILL.md').write_text('别人的技能', encoding='utf-8')
+    result = CliRunner().invoke(app, ['skill', 'install'])
+    assert result.exit_code == 5 and 'SKILL_CONFLICT' in result.output
+    CliRunner().invoke(app, ['skill', 'remove'])
+    assert (home / 'SKILL.md').read_text(encoding='utf-8') == '别人的技能'

@@ -1,6 +1,6 @@
 ---
 name: mediacrawler
-description: 用 mediacrawler CLI 从抖音、B 站、小红书等平台采集真实用户内容，整理成给人看的专题文档，比如旅行攻略、选购对比、经验整理。需要多平台的一手评价、价格、避坑和图片视频时使用；只想抓数据或下载单个视频时直接看 mediacrawler --help
+description: 用 mediacrawler CLI 从抖音、B 站、小红书等平台采集真实用户内容，整理成给人看的专题文档，比如旅行攻略、选购对比、经验整理；也管本机的定时检索。需要多平台的一手评价、价格、避坑和图片视频，或用户问定时检索怎么样、要现在跑一轮、加一个专题时使用；只想抓数据或下载单个视频时直接看 mediacrawler --help
 ---
 
 # MediaCrawler 专题调研
@@ -25,6 +25,18 @@ mediacrawler ocr --check                    # 图片转文字
 
 - **没登录**：`mediacrawler auth login --platform bili --login-mode image`，二维码路径输出在 stderr，文件名带平台（如 `bilibili-login.png`），直接发给用户扫，不要弹系统预览
 - **先问清两件事**：读者是谁（第一次去、预算多少、什么时候出发），以及在哪里看（Typora、Notion、飞书、手机）。格式要按看的地方来定
+
+## 先问收多少
+
+- **收一点点**（查一两个问题、几条内容）：直接用下面的命令，拿到结果就走
+- **大量收集**（一个专题几十上百条、或者要长期跟）：别一口气刷，按“采集”一节逐个关键词慢慢来，跨天也行；需要长期自动收的，用定时检索（见文末）
+
+## 浏览器
+
+- 命令用本机的 Google Chrome，窗口放在主屏角落只露一小块，用户拖出来就能看。**不要加 `--headless`**：无头浏览器的身份一眼就能被平台认出来，只给没有显示器的环境用
+- 浏览器在命令之间留着，下一条命令接着用同一个页面，空闲约 10 分钟自动关；一组命令做完可以 `mediacrawler session close --platform xhs` 关掉，或者最后一条加 `--close`
+- `mediacrawler session status` 看哪些平台的浏览器开着
+- **遇到 `SEARCH_VERIFICATION_REQUIRED`**：命令已经停了，不要重试。告诉用户“某平台要求验证，浏览器窗口在屏幕右下角，可以拖出来手动过”，这个平台今天先别用
 
 ## 额度怎么算
 
@@ -120,3 +132,16 @@ Typora 实测：`==高亮==` 不支持，mermaid 时间线不好看；竖图要�
 ├── _raw/            # 搜索结果、字幕、OCR、原图、抽帧，不提交，用来重建
 └── _build/          # 过程记录、模板和脚本
 ```
+
+## 定时检索
+
+本机有一个按专题自动检索的定时任务（launchd 每 15 分钟看一眼，轮流去抖音、小红书、B 站搜），脚本在仓库 `scripts/topic_runner.py`，材料和汇总在 `~/Downloads/MediaCrawler-检索/`
+
+```bash
+python scripts/topic_runner.py report              # 刷新并看汇总：~/Downloads/MediaCrawler-检索/汇总.md
+python scripts/topic_runner.py now --platform xhs  # 现在就跑一轮（仍受预算和暂停约束）
+```
+
+- **看情况**：读 `汇总.md`，各平台每轮预算、近 24 小时用量、新增、下一轮时间和暂停原因都在里面；明细在 `_运行/runs.jsonl`
+- **加专题、改关键词**：改 `~/Downloads/MediaCrawler-检索/题目.json` 的 `topics`，每个专题有 `name`、`keywords`、`core_terms`（必须命中的核心词）、`exclude_terms`
+- **暂停**是脚本按平台的验证情况自动定的，不要手动清掉；平台要求验证时脚本会弹通知

@@ -21,7 +21,7 @@ export function CliSettings() {
     onSuccess: (result, action) => {
       if (!result.ok) {
         const reasons: Record<string, string> = {
-          permission: '没有写入 /usr/local/bin 的权限',
+          permission: '没有写入 ~/.local/bin 的权限',
           conflict: '已有其他来源的同名命令，未作更改',
           unavailable: '当前版本未包含可用的 CLI',
           busy: '操作进行中，请稍后重试',
@@ -56,7 +56,11 @@ export function CliSettings() {
           ? t('开发模式不可安装')
           : state.conflict
             ? t('已有同名命令')
-            : state.path
+            : state.installed && !state.skill
+              ? t('命令已装，技能没装上，可移除后重装')
+              : state.installed
+                ? t('命令和 Agent 技能都已装好')
+                : t('装到 ~/.local/bin，顺带装好 Agent 技能')
       }
     >
       <Button

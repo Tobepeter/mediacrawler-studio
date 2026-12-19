@@ -275,6 +275,7 @@ export interface CliStatus {
   development: boolean
   available: boolean
   installed: boolean
+  skill?: boolean
   conflict: boolean
   path: string
 }
