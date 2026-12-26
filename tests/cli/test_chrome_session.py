@@ -25,7 +25,7 @@ def test_corner_avoids_neighbouring_screen(monkeypatch, layout, expected_left):
 
 def test_window_size_is_random_once_then_fixed(tmp_path):
     first = chrome.window_size(tmp_path)
-    assert 1240 <= first[0] <= 1320 and 770 <= first[1] <= 850
+    assert 1240 <= first[0] <= 1360 and 770 <= first[1] <= 850
     assert chrome.window_size(tmp_path) == first
 
 

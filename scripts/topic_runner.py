@@ -59,7 +59,8 @@ SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'no_audio', 'audio_unavail
 BUDGET_START = {'dy': 24, 'xhs': 24, 'bili': 64}
 BUDGET_MIN, BUDGET_MAX, BUDGET_STEP, DAY_MAX = 8, 128, 8, 512
 CEILING_DAYS = 7  # 出事后这么多天内，预算最多涨回出事时的下一档
-SESSION_SECONDS = 20 * 60  # 一轮最多 20 分钟，到点 CLI 也不再发起新访问
+SESSION_SECONDS = 20 * 60  # 刷首页和搜索最多 20 分钟，到点 CLI 也不再发起新访问
+PROCESS_SECONDS = 10 * 60  # 整理另有 10 分钟，不然搜索把时间用光就永远轮不到整理
 # 刷首页：开头刷的概率、中途再刷的概率、一轮最多占预算的比例和最多几页
 FEED_FIRST, FEED_AGAIN, FEED_SHARE, FEED_PAGES = 0.5, 0.15, 0.25, [1, 1, 2]
 # 每页点开几条（候选够的话）和权重；点开后看多久；三成概率再翻一页评论
@@ -657,6 +658,11 @@ class Session:
         self.feed_pages = random.choice(FEED_PAGES)
         self.transcribe_left = int(config.get('transcribe_without_subtitles', 2))
 
+    def begin_processing(self):
+        """进入整理：放开留给整理的预算，另给一段时间；静默时段照样停"""
+        self.processing = True
+        self.stop_at = min(now() + PROCESS_SECONDS, quiet_starts(self.config, datetime.now()) or math.inf)
+
     def left(self):
         """还能用多少；搜索和点开阶段给整理留一点"""
         reserve = 0 if self.processing else min(PROCESS_RESERVE, self.budget // 4)
@@ -965,7 +971,7 @@ def refresh(session):
 def process(session):
     """整理已存的相关材料：视频转文字（有字幕直接用，没字幕的每轮限几条）、图多字少的识别图中文字；
     失败的 30 分钟、2 小时后再试，一共三次；被要求验证、额度或时间到了没跑到的不算失败"""
-    session.processing = True
+    session.begin_processing()
     refresh(session)
     items = [(rid, meta) for rid, meta in session.state['items'].items()
              if meta['platform'] == session.platform and (meta.get('score') or 0) >= RELEVANT

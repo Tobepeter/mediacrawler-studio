@@ -718,3 +718,19 @@ def test_searchable_strips_counts_emoji_and_chatty_phrases(runner):
     assert runner.searchable('10件私藏露营好物') == '私藏露营好物'
     assert runner.searchable('❄️大雪中的冬日露营') == '大雪中的冬日露营'
     assert runner.searchable('我爱上冬天的大理') == '' and runner.searchable('大理真的值得去吗') == ''
+
+
+def test_processing_still_runs_after_search_used_up_the_time(runner, monkeypatch):
+    """搜索把 20 分钟用光后，整理有自己的时限；到了静默时段照样不跑"""
+    state = runner.fresh_state()
+    record = {**card(1), 'subtitles': {'status': 'available'}}
+    runner.archive(state, CONFIG['topics'][0], '冬季露营 保暖', record, 8, full=True)
+    calls = fake_cli(runner, monkeypatch, lambda args: ('', None), used=0)
+    session = runner.Session(state, {**CONFIG, 'quiet_hours': []}, 'dy', 24)
+    runner.clock_state['t'] = session.stop_at + 5
+    assert session.call(['search'], 60)[1] and calls == []
+    runner.process(session)
+    assert [args[0] for args in calls] == ['transcribe']
+    assert int(calls[0][calls[0].index('--stop-at') + 1]) == int(runner.now() + runner.PROCESS_SECONDS)
+    monkeypatch.setattr(runner, 'in_quiet', lambda config, moment: True)
+    assert str(session.call(['transcribe'], 60)[1]) == '进入静默时段'
