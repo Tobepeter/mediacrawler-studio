@@ -101,6 +101,53 @@ def test_keeper_gives_verification_page_more_time(tmp_path, monkeypatch, fake_ch
     assert closed == [1] and now['t'] >= chrome.VERIFY_KEEP
 
 
+def test_held_browser_survives_idle_and_update_until_released(tmp_path, monkeypatch, fake_chrome):
+    launched, closed, _, liveness = fake_chrome
+    profile = tmp_path / 'profiles' / 'dy' / 'default'
+    profile.mkdir(parents=True)
+    path = chrome.session_path(tmp_path, 'dy', 'default')
+    chrome.ensure(tmp_path, 'dy', 'default', profile, tmp_path / 'lockbase')
+    chrome.update(path, hold=True)
+    # 代码更新了也接着用
+    monkeypatch.setattr(chrome, 'build_id', lambda: 'new-build')
+    chrome.ensure(tmp_path, 'dy', 'default', profile, tmp_path / 'lockbase')
+    assert len(launched) == 1 and closed == []
+    assert chrome.status(tmp_path)[0]['hold'] and chrome.status(tmp_path)[0]['closes_after'] is None
+    # 空闲一整天看门进程也不关；窗口被人关掉后看门进程自己退出
+    now = {'t': time.time()}
+
+    def sleep(seconds):
+        now['t'] += 3600
+        if now['t'] > start + 86400:
+            liveness['alive'] = False
+    start = now['t']
+    monkeypatch.setattr(chrome.time, 'time', lambda: now['t'])
+    monkeypatch.setattr(chrome.time, 'sleep', sleep)
+    chrome.keep(path)
+    assert closed == [] and now['t'] > start + 86400 and not path.exists()
+
+
+def test_session_open_holds_window_and_reports_busy(tmp_path, monkeypatch, fake_chrome):
+    from filelock import FileLock
+    from typer.testing import CliRunner
+    from mediacrawler_cli.__main__ import app
+    from mediacrawler_cli.state import paths
+    launched, closed, _, _ = fake_chrome
+    centered = []
+    monkeypatch.setattr(chrome, 'enabled', lambda request: True)
+    monkeypatch.setattr(chrome, 'center', lambda state: centered.append(state['port']))
+    command = ['session', 'open', '--platform', 'dy', '--data-dir', str(tmp_path)]
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 0, result.output
+    root, directory, base = paths(str(tmp_path), 'dy', 'default')
+    state = chrome.read(chrome.session_path(root, 'dy', directory.name))
+    assert state['hold'] and not state['fresh'] and centered == [9223]
+    with FileLock(str(base) + '.lock', timeout=0):
+        assert CliRunner().invoke(app, command).exit_code == 4
+    assert CliRunner().invoke(app, ['session', 'close', '--platform', 'dy', '--data-dir', str(tmp_path)]).exit_code == 0
+    assert closed == [9223] and len(launched) == 1
+
+
 def test_disabled_when_headless_or_env(monkeypatch):
     monkeypatch.setattr(chrome, 'enabled', chrome.enabled.__wrapped__ if hasattr(chrome.enabled, '__wrapped__') else chrome.enabled)
     assert not chrome.enabled({'headless': True})

@@ -616,6 +616,31 @@ def session_status(data_dir: Optional[str] = None):
     typer.echo(json.dumps(status(root), ensure_ascii=False))
 
 
+@session.command('open')
+def session_open(platform: str = typer.Option(...), profile: str = 'default', data_dir: Optional[str] = None):
+    """打开这个平台的浏览器并一直留着，直到 session close；窗口放屏幕中间，给人用或调试"""
+    from filelock import FileLock, Timeout
+    from mediacrawler_cli import chrome
+    if platform not in PLATFORMS or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', profile):
+        raise typer.BadParameter('平台或 profile 无效')
+    if not chrome.enabled({}):
+        raise typer.BadParameter('需要 macOS 和 Google Chrome')
+    root, directory, base = paths(data_dir, platform, profile)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    base.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = chrome.session_path(root, platform, directory.name)
+    try:
+        with FileLock(str(base) + '.lock', timeout=0):
+            chrome.ensure(root, platform, directory.name, directory, base)
+            # 先标上再挪窗口：挪不动也不影响留着；fresh 去掉，后面的命令就不会把它收回角落
+            state = chrome.update(path, hold=True, fresh=False)
+            chrome.center(state)
+    except Timeout:
+        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile), 'retryable': True}, ensure_ascii=False), err=True)
+        raise typer.Exit(4)
+    typer.echo(json.dumps({'open': True, 'hold': True}))
+
+
 @session.command('close')
 def session_close(platform: str = typer.Option(...), profile: str = 'default', data_dir: Optional[str] = None):
     """立即关掉这个平台的浏览器；有命令正在用时返回 PROFILE_BUSY"""

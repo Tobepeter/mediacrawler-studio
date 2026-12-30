@@ -160,7 +160,8 @@ mediacrawler ocr --input results.json --auto
 - **常驻 Google Chrome**（macOS 且装了 Google Chrome 时默认）：每个平台一个，用该平台 profile 目录正常启动（不碰你自己的 Chrome），命令经只绑本机的调试端口连上去，做完断开、浏览器留着；下一条命令接着用同一个标签页，已经在平台网站上就不再回首页重开
 - **窗口**：约 1280×800（第一次随机后固定），放主屏不挨副屏的底角，只露约 160×100 的一角，拖出来就能看；启动时被抢的前台会切回去；程序坞会多一个独立的 Chrome 图标
 - **自动关**：空闲 8 到 12 分钟由看门进程关掉；停在验证页时留 30 分钟给人手动处理；命令加 `--close` 做完立即关；应用更新后旧版本开着的浏览器会关掉重开
-- `mediacrawler session status` 看开着的浏览器（平台、空闲多久、多久后关、停在哪），`mediacrawler session close --platform dy` 立即关
+- **一直开着**：`mediacrawler session open --platform dy` 打开窗口并放到屏幕中间，不会空闲关闭，代码更新、命令带 `--close` 也不关，直到 `session close`、`auth logout` 或自己关掉；给人手动用和调试。自动关只看命令的活动，人在窗口里点不算，所以要自己用一阵时先运行它
+- `mediacrawler session status` 看开着的浏览器（平台、空闲多久、多久后关、是否一直开着、停在哪），`mediacrawler session close --platform dy` 立即关
 - `--headless` 或 `MEDIACRAWLER_HEADLESS=1` 改用无头浏览器，只给没有显示器的环境用：无头浏览器的身份带 `HeadlessChrome`，请求又从浏览器发出，平台一眼能看出来
 - 遇到验证：命令立即退出并返回错误码，不重试；窗口停在验证页，程序不碰验证
 

@@ -221,8 +221,8 @@ def run(request):
             if session_file:
                 verification = error is not None and error.code in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED')
                 state = chrome.update(session_file, last_active=time.time(), fresh=False, verification=verification)
-                # 停在验证页的不关，留给人手动处理；退出登录要删资料目录，先关浏览器
-                if state and ((request.get('close') and not verification) or request['action'] == 'logout'):
+                # 停在验证页的、session open 打开的不关，留给人用；退出登录要删资料目录，先关浏览器
+                if state and ((request.get('close') and not verification and not state.get('hold')) or request['action'] == 'logout'):
                     chrome.close(state, session_file)
             if complete and request['action'] == 'logout':
                 shutil.rmtree(profile)

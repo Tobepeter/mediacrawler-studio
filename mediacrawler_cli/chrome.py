@@ -2,6 +2,7 @@
 
 - 用本机装的 Google Chrome 正常启动（单独的资料目录，不碰用户自己的 Chrome），命令经调试端口连上去，干完断开
 - 有窗口，约 1280×800，放主屏不挨副屏的底角，只露一小块；启动时被抢的前台应用切回去
+- 调试或人要长时间用时 session open 把窗口标成 hold：不空闲关、不因代码更新重开、不理 --close，直到 session close
 - 状态文件记着进程、端口、标签页、版本和最后活动时间；版本不同、进程没了就重开
 - 只在 macOS 且装了 Google Chrome 时启用，其余情况、或显式要无头时，走原来的 Playwright 启动
 """
@@ -115,6 +116,25 @@ def corner(size):
     return {'left': int(x), 'top': int(bottom - PEEK[1]), 'width': size[0], 'height': size[1]}
 
 
+def center(state):
+    """窗口挪到主屏中间，给人用"""
+    from playwright.sync_api import sync_playwright
+    found = screens()
+    if not found:
+        return
+    left, top, width, height, _ = found[0]
+    size = state['window']
+    bounds = {'left': int(left + max(0, width - size[0]) / 2), 'top': int(top + max(0, height - size[1]) / 2),
+              'width': size[0], 'height': size[1]}
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{state["port"]}', timeout=15000)
+        context = browser.contexts[0]
+        session = context.new_cdp_session(context.pages[0] if context.pages else context.new_page())
+        window = session.send('Browser.getWindowForTarget')
+        session.send('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': bounds})
+        browser.close()
+
+
 def window_size(profile_dir):
     """随机一次后固定：同一个人的浏览器窗口不会天天变"""
     path = Path(profile_dir) / 'studio-window.json'
@@ -178,14 +198,15 @@ def ensure(root, platform, profile, profile_dir, base):
     path = session_path(root, platform, profile)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state = read(path)
-    if state and alive(state.get('chrome', {})) and state.get('build') == build_id() and responding(state['port']):
+    current = state and (state.get('hold') or state.get('build') == build_id())
+    if current and alive(state.get('chrome', {})) and responding(state['port']):
         return update(path, last_active=time.time()) or state
     if state:
         close(state, path)
     port, pid = launch(profile_dir)
     state = {'platform': platform, 'profile': profile, 'port': port, 'chrome': identity(pid) if pid else {},
              'profile_dir': str(profile_dir), 'build': build_id(), 'started': time.time(), 'last_active': time.time(),
-             'keep': random.uniform(*KEEP), 'target': None, 'fresh': True, 'window': window_size(profile_dir),
+             'keep': random.uniform(*KEEP), 'hold': bool(state and state.get('hold')), 'target': None, 'fresh': True, 'window': window_size(profile_dir),
              'lock': str(base) + '.lock', 'position': {'state': 'blank'}}
     atomic_json(path, state)
     spawn_keeper(path)
@@ -233,6 +254,8 @@ def keep(path):
         if not alive(state.get('chrome') or {}):
             path.unlink(missing_ok=True)
             return
+        if state.get('hold'):
+            continue
         limit = VERIFY_KEEP if state.get('verification') else state.get('keep', KEEP[0])
         if time.time() - state.get('last_active', 0) < limit:
             continue
@@ -251,6 +274,7 @@ def status(root):
         if not state:
             continue
         found.append({'platform': state.get('platform'), 'profile': state.get('profile'), 'alive': alive(state.get('chrome') or {}),
-                      'idle_seconds': round(time.time() - state.get('last_active', 0)), 'closes_after': round(state.get('keep', 0)),
+                      'idle_seconds': round(time.time() - state.get('last_active', 0)), 'hold': bool(state.get('hold')),
+                      'closes_after': None if state.get('hold') else round(VERIFY_KEEP if state.get('verification') else state.get('keep', 0)),
                       'position': state.get('position'), 'started': state.get('started')})
     return found
