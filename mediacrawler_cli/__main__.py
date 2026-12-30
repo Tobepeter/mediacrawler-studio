@@ -617,7 +617,8 @@ def session_status(data_dir: Optional[str] = None):
 
 
 @session.command('open')
-def session_open(platform: str = typer.Option(...), profile: str = 'default', data_dir: Optional[str] = None):
+def session_open(platform: str = typer.Option(...), profile: str = 'default', data_dir: Optional[str] = None,
+                 sound: bool = typer.Option(False, '--sound', help='放出声音；默认静音。和现在开着的不一样时会重开浏览器')):
     """打开这个平台的浏览器并一直留着，直到 session close；窗口放屏幕中间，给人用或调试"""
     from filelock import FileLock, Timeout
     from mediacrawler_cli import chrome
@@ -631,14 +632,14 @@ def session_open(platform: str = typer.Option(...), profile: str = 'default', da
     path = chrome.session_path(root, platform, directory.name)
     try:
         with FileLock(str(base) + '.lock', timeout=0):
-            chrome.ensure(root, platform, directory.name, directory, base)
+            chrome.ensure(root, platform, directory.name, directory, base, sound=sound)
             # 先标上再挪窗口：挪不动也不影响留着；fresh 去掉，后面的命令就不会把它收回角落
             state = chrome.update(path, hold=True, fresh=False)
             chrome.center(state)
     except Timeout:
         typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile), 'retryable': True}, ensure_ascii=False), err=True)
         raise typer.Exit(4)
-    typer.echo(json.dumps({'open': True, 'hold': True}))
+    typer.echo(json.dumps({'open': True, 'hold': True, 'sound': sound}))
 
 
 @session.command('close')

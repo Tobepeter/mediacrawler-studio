@@ -32,7 +32,7 @@ def test_window_size_is_random_once_then_fixed(tmp_path):
 @pytest.fixture
 def fake_chrome(monkeypatch, tmp_path):
     launched, closed, kept = [], [], []
-    monkeypatch.setattr(chrome, 'launch', lambda profile_dir: launched.append(profile_dir) or (9222 + len(launched), 4242))
+    monkeypatch.setattr(chrome, 'launch', lambda profile_dir, sound=False: launched.append(sound) or (9222 + len(launched), 4242))
     monkeypatch.setattr(chrome, 'identity', lambda pid: {'pid': pid, 'created': 1.0})
     monkeypatch.setattr(chrome, 'responding', lambda port: True)
     monkeypatch.setattr(chrome, 'spawn_keeper', lambda path: kept.append(path))
@@ -144,8 +144,27 @@ def test_session_open_holds_window_and_reports_busy(tmp_path, monkeypatch, fake_
     assert state['hold'] and not state['fresh'] and centered == [9223]
     with FileLock(str(base) + '.lock', timeout=0):
         assert CliRunner().invoke(app, command).exit_code == 4
+    # 默认静音；再开一次接着用，要声音才重开
+    assert CliRunner().invoke(app, command).exit_code == 0 and launched == [False]
+    assert CliRunner().invoke(app, [*command, '--sound']).exit_code == 0 and launched == [False, True]
     assert CliRunner().invoke(app, ['session', 'close', '--platform', 'dy', '--data-dir', str(tmp_path)]).exit_code == 0
-    assert closed == [9223] and len(launched) == 1
+    assert closed == [9223, 9224]
+
+
+def test_launch_is_muted_unless_sound_requested(tmp_path, monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        (tmp_path / 'DevToolsActivePort').write_text('9222\n')
+    monkeypatch.setattr(chrome.subprocess, 'run', run)
+    monkeypatch.setattr(chrome, 'responding', lambda port: True)
+    monkeypatch.setattr(chrome, 'chrome_pid', lambda profile_dir: 1)
+    monkeypatch.setattr(chrome, 'frontmost', lambda: 1)
+    monkeypatch.setattr(chrome, 'activate', lambda pid: None)
+    chrome.launch(tmp_path)
+    chrome.launch(tmp_path, sound=True)
+    assert '--mute-audio' in commands[0] and '--mute-audio' not in commands[1]
 
 
 def test_disabled_when_headless_or_env(monkeypatch):

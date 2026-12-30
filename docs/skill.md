@@ -36,7 +36,7 @@ mediacrawler ocr --check                    # 图片转文字
 - 命令用本机的 Google Chrome，窗口放在主屏角落只露一小块，用户拖出来就能看。**不要加 `--headless`**：无头浏览器的身份一眼就能被平台认出来，只给没有显示器的环境用
 - 浏览器在命令之间留着，下一条命令接着用同一个页面，空闲约 10 分钟自动关；一组命令做完可以 `mediacrawler session close --platform xhs` 关掉，或者最后一条加 `--close`
 - `mediacrawler session status` 看哪些平台的浏览器开着
-- 用户要自己在窗口里操作一阵时，先运行 `mediacrawler session open --platform dy`：窗口放到屏幕中间，不会空闲关闭，用完 `session close`。平时采集不用它
+- 用户要自己在窗口里操作一阵时，先运行 `mediacrawler session open --platform dy`：窗口放到屏幕中间，不会空闲关闭，默认静音（要声音加 `--sound`），用完 `session close`。平时采集不用它
 - **遇到 `SEARCH_VERIFICATION_REQUIRED`**：命令已经停了，不要重试。告诉用户“某平台要求验证，浏览器窗口在屏幕右下角，可以拖出来手动过”，这个平台今天先别用
 
 ## 额度怎么算

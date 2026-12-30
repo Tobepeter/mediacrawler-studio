@@ -24,7 +24,7 @@ KEEP = (8 * 60, 12 * 60)  # 空闲多久关，每次开浏览器时随机取一�
 VERIFY_KEEP = 30 * 60  # 停在验证页时多留一会儿，给人手动处理
 PEEK = (160, 100)  # 露在屏幕里的那一角
 FLAGS = ('--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--no-first-run',
-         '--no-default-browser-check', '--mute-audio',
+         '--no-default-browser-check',
          # 登录资料是 Playwright 建的，Cookie 用的是替身钥匙串加密；不加读不出登录，也免得弹钥匙串授权
          '--use-mock-keychain')
 
@@ -164,12 +164,13 @@ def chrome_pid(profile_dir):
     return None
 
 
-def launch(profile_dir):
+def launch(profile_dir, sound=False):
     profile_dir = Path(profile_dir)
     port_file = profile_dir / 'DevToolsActivePort'
     port_file.unlink(missing_ok=True)
     before = frontmost()
-    subprocess.run(['open', '-g', '-n', '-a', str(CHROME_APP), '--args', f'--user-data-dir={profile_dir}', *FLAGS, 'about:blank'],
+    subprocess.run(['open', '-g', '-n', '-a', str(CHROME_APP), '--args', f'--user-data-dir={profile_dir}', *FLAGS,
+                    *([] if sound else ['--mute-audio']), 'about:blank'],
                    check=True, capture_output=True, timeout=20)
     deadline = time.monotonic() + 20
     port = None
@@ -193,20 +194,21 @@ def launch(profile_dir):
     return port, pid
 
 
-def ensure(root, platform, profile, profile_dir, base):
-    """拿到一个能用的浏览器；没有、进程没了、版本不同就重开。调用方已持有这个 profile 的锁"""
+def ensure(root, platform, profile, profile_dir, base, sound=None):
+    """拿到一个能用的浏览器；没有、进程没了、版本不同就重开；默认静音，静音只能在启动时定，sound 指定了又和现在不同也重开。调用方已持有这个 profile 的锁"""
     path = session_path(root, platform, profile)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state = read(path)
     current = state and (state.get('hold') or state.get('build') == build_id())
-    if current and alive(state.get('chrome', {})) and responding(state['port']):
+    same_sound = sound is None or (state and bool(state.get('sound')) == sound)
+    if current and same_sound and alive(state.get('chrome', {})) and responding(state['port']):
         return update(path, last_active=time.time()) or state
     if state:
         close(state, path)
-    port, pid = launch(profile_dir)
+    port, pid = launch(profile_dir, bool(sound))
     state = {'platform': platform, 'profile': profile, 'port': port, 'chrome': identity(pid) if pid else {},
              'profile_dir': str(profile_dir), 'build': build_id(), 'started': time.time(), 'last_active': time.time(),
-             'keep': random.uniform(*KEEP), 'hold': bool(state and state.get('hold')), 'target': None, 'fresh': True, 'window': window_size(profile_dir),
+             'keep': random.uniform(*KEEP), 'hold': bool(state and state.get('hold')), 'sound': bool(sound), 'target': None, 'fresh': True, 'window': window_size(profile_dir),
              'lock': str(base) + '.lock', 'position': {'state': 'blank'}}
     atomic_json(path, state)
     spawn_keeper(path)
