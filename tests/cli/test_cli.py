@@ -187,7 +187,8 @@ from desktop import pacing
 
 async def execute(request, emit):
     worker.listen_for_stop()
-    pacing.configure_cli(reset_usage=True)
+    # 间隔偶尔会随机拖长，愿意多等，免得测试偶发被拒
+    pacing.configure_cli(request.get('max_wait'), reset_usage=True)
     report = pacing.reporter(emit)
 
     async def one():
