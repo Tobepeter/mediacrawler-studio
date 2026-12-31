@@ -8,8 +8,9 @@ from urllib.parse import unquote, urlparse
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+from desktop.browse import look
 from desktop.browse.hand import CannotClick
-from desktop.pacing import acting, reporter, start_cooldown, visit
+from desktop.pacing import acting, start_cooldown
 from desktop.paging import CreatorError, decode_cursor, encode_cursor
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
@@ -168,7 +169,7 @@ async def human_search(runner, query, cursor, save):
     query = state.get('q') or query
     seen = int(state.get('n') or 0)
     browser = runner.browser
-    store, report, wait = runner.store, reporter(runner.emit), runner.request.get('waitLimit')
+    store = runner.store
     requested = runner.request.get('max_pages')
     pages = requested if isinstance(requested, int) and requested > 0 else 1
 
@@ -183,14 +184,14 @@ async def human_search(runner, query, cursor, save):
             # 从回车或开始滑，到这一页读完存好，算一个动作，中途要求停下也先做完
             with acting():
                 if index == 0 and not continuing:
-                    async with visit('dy', 'search', report, wait):
+                    async with browser.step('search'):
                         await type_query(browser, query)
                         response = await responses.next(FIRST_WAIT)
                     if response is None:
                         # 可能是弹了验证，也可能页面没反应，都不能当成没有结果
                         await browser.missing('搜索结果')
                 else:
-                    async with visit('dy', 'search_page', report, wait):
+                    async with browser.step('search_page'):
                         response = await scroll_for_more(browser, responses)
                 await check_page(runner, response)
                 if response is None:
@@ -204,6 +205,7 @@ async def human_search(runner, query, cursor, save):
                     response.update({k: extra[k] for k in ('has_more', 'cursor', 'search_nil_info') if k in extra})
                 await check_page(runner, response)
                 seen += 1
+                browser.look(look.cards(len(response.get('data') or [])))
                 for row in response.get('data') or []:
                     if len(store.ids) >= store.limit:
                         break
@@ -214,5 +216,3 @@ async def human_search(runner, query, cursor, save):
                     return
             # 每页都记下位置：后面被拦下或停下时，从这里接着滑，不用重新搜
             publish(True)
-            if index + 1 < pages:
-                await pause(2, 6)

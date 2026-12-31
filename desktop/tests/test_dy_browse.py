@@ -29,7 +29,7 @@ class FakePage:
 
     def __init__(self, pages, captcha=False, url='https://www.douyin.com/jingxuan'):
         self.pages, self.captcha, self.url = list(pages), captcha, url
-        self.handlers, self.typed, self.wheels, self.clicks = [], [], 0, 0
+        self.handlers, self.typed, self.wheels, self.clicks, self.looks = [], [], 0, 0, []
         page = self
 
         class Keyboard:
@@ -99,7 +99,7 @@ class FakePage:
 def runner(page, limit=50, max_pages=1):
     events = []
     store = SimpleNamespace(ids=set(), limit=limit)
-    browser = SimpleNamespace(page=page, hand=page.hand, site=page, check=page.check, missing=page.missing)
+    browser = SimpleNamespace(page=page, hand=page.hand, site=page, check=page.check, missing=page.missing, step=page.step, look=page.looks.append)
     return SimpleNamespace(page=page, browser=browser, store=store, request={'max_pages': max_pages}, events=events,
                            emit=lambda kind, **detail: events.append((kind, detail)))
 
@@ -121,7 +121,7 @@ def quick(monkeypatch):
         async def __aexit__(self, *exc):
             return False
     visits = []
-    monkeypatch.setattr(dy_browse, 'visit', lambda platform, group, *rest: Visit(platform, group))
+    monkeypatch.setattr(FakePage, 'step', lambda self, group: Visit('dy', group), raising=False)
     return visits
 
 
@@ -148,6 +148,7 @@ def test_types_query_then_scrolls_for_each_more_page(quick):
     saved, last = run(runner(page, max_pages=3))
     assert ''.join(page.typed) == '大理 喜洲' and page.clicks == 1
     assert saved == ['1', '2', '3', '4', '5'] and page.wheels >= 12
+    assert len(page.looks) == 3  # 每页都要看一会儿
     assert quick == ['search', 'search_page', 'search_page']  # 回车和每次滑出新的一页各排一次队
     assert last['has_more'] and decode_cursor(last['next_cursor'], 'search') == {'v': 1, 'k': 'search', 'q': '大理 喜洲', 'h': 1, 'n': 3}
 

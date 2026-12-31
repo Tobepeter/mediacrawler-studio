@@ -49,7 +49,8 @@ mediacrawler ocr --check                    # 图片转文字
 | `search` 每条作品，`--no-media` | 1 次 | 1 次 | 0 次 |
 | 10 分钟内最多补多少条 | 约 40 条 | 约 40 条 | 不受此额度限制 |
 
-抖音的推荐、作品、评论、博主默认像人一样在页面里看，每次条数不固定，按 `next_cursor` 接着要就行；返回 `PAGE_CHANGED` 可稍后再试，很急才加 `--browse api`
+抖音的推荐、作品、评论、博主默认像人一样在页面里看，每次条数不固定，按 `next_cursor` 接着要就行；返回 `PAGE_CHANGED` 可稍后再试，很急才加 `--browse api`。它会像人一样看完再翻，批量看作品时一条十几秒是正常的，`--timeout` 要给够
+- 返回 `RESTING` 是逛得够久了，按 `retry_after` 再来；返回 `WINDOW_IN_USE` 是用户正在用采集窗口，过一会儿再试，不要改走接口硬跑
 
 `comments` 一次约 2 次，`transcribe --source` 抖音 1 次。B 站批量先用 `--no-media` 粗筛
 

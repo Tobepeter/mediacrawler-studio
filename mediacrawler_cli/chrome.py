@@ -22,6 +22,7 @@ from mediacrawler_cli.state import atomic_json, identity, alive
 CHROME_APP = Path('/Applications/Google Chrome.app')
 KEEP = (8 * 60, 12 * 60)  # 空闲多久关，每次开浏览器时随机取一个
 VERIFY_KEEP = 30 * 60  # 停在验证页时多留一会儿，给人手动处理
+USING_SECONDS = 60  # 人停手这么久，才算不在用这个窗口
 PEEK = (160, 100)  # 露在屏幕里的那一角
 FLAGS = ('--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--no-first-run',
          '--no-default-browser-check',
@@ -85,6 +86,20 @@ def activate(pid):
             pass
 
 
+def in_use(state):
+    """人正在这个窗口里操作：它在最前面，而且刚点过、打过字或滚过。看的是系统里的真实输入，程序的点击不算"""
+    pid = ((state or {}).get('chrome') or {}).get('pid')
+    if not pid:
+        return False
+    try:
+        front, idle = json.loads(jxa('ObjC.import("AppKit"); ObjC.import("CoreGraphics");'
+                                     ' JSON.stringify([$.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier,'
+                                     ' Math.min(...[1, 3, 10, 22].map(kind => $.CGEventSourceSecondsSinceLastEventType(1, kind)))])'))
+    except (ValueError, TypeError, subprocess.SubprocessError, OSError):
+        return False
+    return front == pid and idle < USING_SECONDS
+
+
 def screens():
     """各屏幕的全局坐标（左上原点）：[(left, top, width, height, visible_bottom)]，第一个是主屏"""
     try:
@@ -116,16 +131,20 @@ def corner(size):
     return {'left': int(x), 'top': int(bottom - PEEK[1]), 'width': size[0], 'height': size[1]}
 
 
-def center(state):
-    """窗口挪到主屏中间，给人用"""
-    from playwright.sync_api import sync_playwright
+def middle(size):
+    """主屏中间，给人用"""
     found = screens()
     if not found:
-        return
+        return None
     left, top, width, height, _ = found[0]
-    size = state['window']
-    bounds = {'left': int(left + max(0, width - size[0]) / 2), 'top': int(top + max(0, height - size[1]) / 2),
-              'width': size[0], 'height': size[1]}
+    return {'left': int(left + max(0, width - size[0]) / 2), 'top': int(top + max(0, height - size[1]) / 2),
+            'width': size[0], 'height': size[1]}
+
+
+def place(state, bounds):
+    if not bounds:
+        return
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(f'http://127.0.0.1:{state["port"]}', timeout=15000)
         context = browser.contexts[0]
@@ -202,14 +221,19 @@ def ensure(root, platform, profile, profile_dir, base, sound=None):
     current = state and (state.get('hold') or state.get('build') == build_id())
     same_sound = sound is None or (state and bool(state.get('sound')) == sound)
     if current and same_sound and alive(state.get('chrome', {})) and responding(state['port']):
-        return update(path, last_active=time.time()) or state
+        stale = state.get('keeper') != build_id()
+        state = update(path, last_active=time.time(), keeper=build_id()) or state
+        if stale:
+            # 一直开着的窗口跨过了应用更新，看门进程换成新的，旧的自己会退
+            spawn_keeper(path)
+        return state
     if state:
         close(state, path)
     port, pid = launch(profile_dir, bool(sound))
     state = {'platform': platform, 'profile': profile, 'port': port, 'chrome': identity(pid) if pid else {},
              'profile_dir': str(profile_dir), 'build': build_id(), 'started': time.time(), 'last_active': time.time(),
              'keep': random.uniform(*KEEP), 'hold': bool(state and state.get('hold')), 'sound': bool(sound), 'target': None, 'fresh': True, 'window': window_size(profile_dir),
-             'lock': str(base) + '.lock', 'position': {'state': 'blank'}}
+             'lock': str(base) + '.lock', 'keeper': build_id(), 'position': {'state': 'blank'}}
     atomic_json(path, state)
     spawn_keeper(path)
     return state
@@ -248,6 +272,7 @@ def close(state, path=None):
 def keep(path):
     """看门进程：浏览器空闲够久、且没有命令在用（拿得到 profile 锁）就关掉，自己也退出"""
     path = Path(path)
+    mine = build_id()
     while True:
         time.sleep(random.uniform(15, 25))
         state = read(path)
@@ -256,6 +281,12 @@ def keep(path):
         if not alive(state.get('chrome') or {}):
             path.unlink(missing_ok=True)
             return
+        if state.get('keeper', mine) != mine:
+            return
+        if state.get('waiting'):
+            from mediacrawler_cli import verify
+            verify.watch(path, state)
+            state = read(path) or state
         if state.get('hold'):
             continue
         limit = VERIFY_KEEP if state.get('verification') else state.get('keep', KEEP[0])

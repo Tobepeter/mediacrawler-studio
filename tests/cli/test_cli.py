@@ -112,7 +112,7 @@ def test_cooldown_refuses_before_starting_anything(tmp_path, monkeypatch, capsys
     import mediacrawler_cli.runtime as runtime
     from desktop.pacing import start_cooldown
     start_cooldown('bili')
-    monkeypatch.setattr(runtime.chrome, 'enabled', lambda request: pytest.fail('冷却中不该去开浏览器'))
+    monkeypatch.setattr(runtime.chrome, 'ensure', lambda *args, **kwargs: pytest.fail('冷却中不该去开浏览器'))
     monkeypatch.setattr(runtime.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('冷却中不该启动采集'))
     with pytest.raises(CLIError, match='RATE_COOLDOWN') as error:
         run(request(tmp_path))
@@ -156,11 +156,57 @@ def test_working_time_winds_down_before_the_hard_stop(tmp_path, monkeypatch, cap
     ({'action': 'feed'}, 'human'), ({'action': 'comments', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'creator'}, 'human'),
     ({'action': 'download', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'search'}, 'api'), ({'action': 'login'}, 'api'),
     ({'action': 'feed', 'browse': 'api'}, 'api'), ({'action': 'collect', 'mode': 'search', 'browse': 'human'}, 'human'),
-    ({'action': 'feed', 'platform': 'bili'}, 'api'), ({'action': 'feed', 'cdp': None}, 'api'),
+    ({'action': 'feed', 'platform': 'bili'}, 'api'), ({'action': 'feed', 'resident': False}, 'api'),
 ])
 def test_browse_mode_follows_the_action(values, expected):
     from mediacrawler_cli.runtime import browse_mode
-    assert browse_mode({'platform': 'dy', 'cdp': {'port': 1}, **values}) == expected
+    values = dict(values)
+    assert browse_mode({'platform': 'dy', **values}, values.pop('resident', True)) == expected
+
+
+def looking(tmp_path, monkeypatch, lock_timeout=0):
+    from mediacrawler_cli import runtime
+    monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path / 'pacing'))
+    monkeypatch.setattr(runtime.chrome, 'enabled', lambda request: True)
+    monkeypatch.setattr(runtime.chrome, 'ensure', lambda *args, **kwargs: pytest.fail('不该开浏览器'))
+    return {'platform': 'dy', 'action': 'feed', 'data_dir': str(tmp_path), 'profile': 'default', 'lock_timeout': lock_timeout,
+            'timeout': 60, 'format': 'jsonl', 'browse': 'auto'}
+
+
+def test_gives_way_when_the_user_is_using_the_window(tmp_path, monkeypatch):
+    from mediacrawler_cli import runtime
+    request = looking(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime.chrome, 'in_use', lambda state: True)
+    with pytest.raises(CLIError, match='WINDOW_IN_USE') as error:
+        runtime.run(dict(request))
+    assert '你正在用' in error.value.detail
+    # 走接口不动页面，不用让
+    monkeypatch.setattr(runtime.chrome, 'ensure', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError()))
+    with pytest.raises(CLIError, match='BROWSER_START_FAILED'):
+        runtime.run({**request, 'browse': 'api'})
+
+
+def test_waits_for_the_user_when_asked(tmp_path, monkeypatch):
+    from mediacrawler_cli import runtime
+    request = looking(tmp_path, monkeypatch, lock_timeout=30)
+    using = [True, True, False]
+    monkeypatch.setattr(runtime.chrome, 'in_use', lambda state: using.pop(0))
+    monkeypatch.setattr(runtime.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(runtime.chrome, 'ensure', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError()))
+    with pytest.raises(CLIError, match='BROWSER_START_FAILED'):
+        runtime.run(request)
+    assert not using
+
+
+def test_resting_is_refused_before_opening_the_browser(tmp_path, monkeypatch):
+    from desktop.browse.stroll import Stroll
+    from mediacrawler_cli import runtime
+    request = looking(tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime.chrome, 'in_use', lambda state: False)
+    monkeypatch.setattr(Stroll, 'refusal', lambda self, stroll, now: self.resting('歇一会儿', 60))
+    with pytest.raises(CLIError, match='RESTING') as error:
+        runtime.run(request)
+    assert error.value.retry_after == 60
 
 
 @pytest.mark.parametrize('args', [['--platform', 'bili', '--browse', 'human'], ['--browse', 'human', '--headless'], ['--browse', 'x']])

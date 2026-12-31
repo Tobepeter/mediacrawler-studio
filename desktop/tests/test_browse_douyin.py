@@ -1,5 +1,6 @@
 """用真的 Chromium 打开假的抖音页面：页面自己请求数据，动作只负责滑和点"""
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -11,6 +12,7 @@ from desktop.browse import douyin, hand, site
 from desktop.browse.douyin import DouyinBrowser
 from desktop.browse.hand import CannotClick
 from desktop.browse.motion import plan
+from desktop.browse.stroll import Stroll
 from desktop.paging import CreatorError
 from mediacrawler_cli.browser import options
 
@@ -119,6 +121,9 @@ async def world(tmp_path, monkeypatch):
     quick = lambda low, high: site.asyncio.sleep(0.15)
     monkeypatch.setattr(site, 'pause', quick)
     monkeypatch.setattr(douyin, 'pause', quick)
+    # 停留多久单独测过；需要时用例自己改
+    for name in ('work', 'comments', 'cards'):
+        monkeypatch.setattr(douyin.look, name, lambda value: 0)
     # 手上的动作照做，只是快十倍
     monkeypatch.setattr(hand, 'asyncio', SimpleNamespace(sleep=lambda seconds: site.asyncio.sleep(seconds / 10)))
     monkeypatch.setattr(douyin, 'GLANCE_CHANCE', 0)
@@ -197,6 +202,30 @@ async def test_creator_pages_keep_positions(world):
     third = await world.visit().get_user_aweme_posts('MS4w', str(second['max_cursor']))
     assert third['aweme_list'][0]['aweme_id'] == '30' and not third['has_more']
     assert world.turns.count('creator') == 1
+
+
+async def test_next_action_waits_until_the_work_is_watched(world, monkeypatch):
+    waits = []
+
+    async def linger(platform, until, report=None):
+        waits.append(round(until - time.time()))
+    monkeypatch.setattr(douyin, 'linger', linger)
+    monkeypatch.setattr(douyin.look, 'work', lambda detail: 20)
+    browser = world.visit()
+    await browser.get_video_by_id('77')
+    await browser.get_aweme_comments('77')  # 已经在手里，不算新动作
+    await browser.get_video_by_id('78')
+    assert waits[0] <= 0 and waits[1:] == [20]
+    assert Stroll('dy').status()['today'] == 2
+
+
+async def test_resting_stops_before_touching_the_page(world, monkeypatch):
+    monkeypatch.setattr('desktop.browse.stroll.DAILY', 0)
+    Stroll('dy').turn(0)
+    monkeypatch.setattr(Stroll, 'refusal', lambda self, stroll, now: self.resting('歇一会儿', 60))
+    with pytest.raises(CreatorError) as error:
+        await world.visit().get_video_by_id('77')
+    assert error.value.code == 'RESTING' and not world.fake.requests and not world.turns
 
 
 async def test_unknown_position_is_refused(world, monkeypatch):

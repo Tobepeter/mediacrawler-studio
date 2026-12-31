@@ -163,7 +163,7 @@ mediacrawler ocr --input results.json --auto
 - **一直开着**：`mediacrawler session open --platform dy` 打开窗口并放到屏幕中间，不会空闲关闭，代码更新、命令带 `--close` 也不关，直到 `session close`、`auth logout` 或自己关掉；给人手动用和调试。默认整个浏览器静音，想听声音加 `--sound`。自动关只看命令的活动，人在窗口里点不算，所以要自己用一阵时先运行它
 - `mediacrawler session status` 看开着的浏览器（平台、空闲多久、多久后关、是否一直开着、停在哪），`mediacrawler session close --platform dy` 立即关
 - `--headless` 或 `MEDIACRAWLER_HEADLESS=1` 改用无头浏览器，只给没有显示器的环境用：无头浏览器的身份带 `HeadlessChrome`，请求又从浏览器发出，平台一眼能看出来
-- 遇到验证：命令立即退出并返回错误码，不重试；窗口停在验证页，程序不碰验证
+- 遇到验证：命令立即退出并返回错误码，不重试，程序不碰滑块。页面上真有滑块时，窗口移到屏幕中间并发系统通知；看门进程每 20 秒左右看一眼，滑块没了就把冷却缩短到 2 到 5 分钟、窗口放回角落、再通知一次。`session open` 开着的窗口不挪。走接口的验证不显示在页面上，没有滑块可滑，照旧等冷却
 
 **走页面还是走接口** `--browse auto|human|api`，用在 `feed`、`comments`、`collect`、`creator posts`、`download`、`transcribe`、`ocr`
 
@@ -173,8 +173,11 @@ mediacrawler ocr --input results.json --auto
 - 走了哪条看 stderr 里 `run-summary` 的 `browse`；页面没加载出数据时返回 `PAGE_CHANGED`，不会悄悄改走接口
 - **条数**：一次滑动页面常连着加载几页，会一起交出来，所以每次条数不固定；游标和接口通用。续页时页面还停在原处就接着滑，已经离开或滑过了就重新打开、从头滑到那里
 - **节流**：打开一个页面、滑出新的一页、点一次展开各算一个动作，照常排队。还停在首页时，偶尔会先滑几下再去看别的（`feed_page` 一次），时间紧或额度不够就跳过
+- **看多久**：每样东西看完才做下一步，按视频长短、图片张数、评论多少估，2 到 45 秒；两条命令之间过去的时间算在内。要等 5 秒以上时 stderr 会说“放慢节奏”，这段等待不受 `--max-wait` 限制。数值是估的（`look.py`），没有线上压测
+- **逛多久**：连续逛 15 到 25 分钟就歇 8 到 15 分钟，一天最多 400 个动作，到了返回 `RESTING` 和 `retry_after`；`rate status --platform dy` 的 `stroll` 能看逛了多久、今天做了多少。走接口不受这条限制
+- **让着人**：采集窗口在最前面、而且你 1 分钟内点过、打过字或滚过，就不动它，返回 `WINDOW_IN_USE`；`--lock-timeout` 可以等你停手。只在命令开始时看，开始后你再去点窗口，命令不会停
 - **不会做的事**：不点赞、收藏、关注、分享、评论，这些按钮即使挡在鼠标下也拒绝点；弹出验证立即停并进入冷却，滑块只由人过
-- 代码在 `desktop/browse/`：`hand.py` 管鼠标和滚动，`site.py` 收页面数据、等下一页、查验证，`douyin.py` 是抖音的各个动作，`motion.py` 是鼠标轨迹（移植自 Cua Cursor Motion，MIT）
+- 代码在 `desktop/browse/`：`hand.py` 管鼠标和滚动，`site.py` 收页面数据、等下一页、查验证，`douyin.py` 是抖音的各个动作，`look.py` 估看多久，`stroll.py` 管逛多久，`motion.py` 是鼠标轨迹（移植自 Cua Cursor Motion，MIT）
 
 **拟人搜索** `search --platform dy --browse human`（目前只有抖音，默认关，很容易弹验证）：鼠标移到页面的搜索框点一下、一个字一个字打关键词、回车；找不到搜索框或回车后没出结果就返回 `PAGE_CHANGED`，不会直接跳结果页网址；结果出来后一次滑几百像素、停一停、偶尔往回滑，滑到底页面自己加载下一页就停。数据从页面自己发出的搜索接口响应里读（`desktop/dy_browse.py`），不额外发请求。回车和每次滑出新的一页各算一个访问动作，照常经节流排队。游标只记关键词和滑到第几页：续页时页面还停在这个搜索结果上就接着滑，已经离开就重新搜。带筛选（排序、发布时间）时照常走接口。页面上弹出滑块或接口说要验证就立即停，返回 `SEARCH_VERIFICATION_REQUIRED`，窗口留在验证页。调试时 `MEDIACRAWLER_TRACE_ERRORS=1` 把 worker 的完整堆栈写到 stderr
 
@@ -198,6 +201,8 @@ runs/{platform}/{profile}/{run_id}/  任务状态、临时二维码
 | 情况 | 默认 | 想改 |
 | --- | --- | --- |
 | 浏览器正被别的命令用 | 立刻返回 `PROFILE_BUSY`，说明在做什么、已经多久 | `--lock-timeout 秒数` 愿意等，最多 300 |
+| 你正在用采集窗口（只限走页面） | 立刻返回 `WINDOW_IN_USE`，不动窗口 | `--lock-timeout 秒数` 等你停手 |
+| 逛得够久了（只限走页面） | 立刻返回 `RESTING` 和 `retry_after` | 到时间再来，急用加 `--browse api` |
 | 平台在冷却 | 立刻返回 `RATE_COOLDOWN` 和 `retry_after`，不开浏览器，也不发请求 | 不能等，到时间再来 |
 | 访问太密，要等一会儿 | 开始前要等超过 3 秒返回 `RATE_WAIT_EXCEEDED` 和 `retry_after` | `--max-wait 秒数`，最多 600 |
 | 工作太久 | 多数命令 900 秒返回 `TASK_TIMEOUT`，已拿到的结果照常输出 | `--timeout 秒数` |

@@ -416,6 +416,8 @@ def past_deadline(message):
     return CreatorError('DEADLINE_REACHED', message)
 
 
+# 看一样东西最多停这么久
+LINGER_SECONDS = 60
 # 要求停下后，手上这一步最多再给这么久
 STOP_GRACE_SECONDS = 12
 # 正在进行的访问动作数，一次请求、一次“回车到结果读完”都算一个；queued 是其中还在排队、没真正开始的
@@ -466,6 +468,19 @@ async def queue_sleep(seconds):
         active['queued'] -= 1
     if cli_policy.get('stopping'):
         raise stopped()
+
+
+async def linger(platform, until, report=None):
+    """上一样东西还没看完：补足剩下的时间；两条命令之间过去的时间已经算在内"""
+    wait = min(until - time.time(), LINGER_SECONDS)
+    if wait <= 0 or cli_policy['bypass']:
+        return
+    deadline = cli_policy.get('deadline')
+    if deadline and time.time() + wait >= deadline:
+        raise past_deadline('看完手上的要到截止时间之后，这次不再访问')
+    if report:
+        report('pacing-wait', key=platform, group='look', seconds=round(wait, 1))
+    await queue_sleep(wait)
 
 
 def usage():
@@ -525,9 +540,23 @@ def start_cooldown(platform, now=None):
     return seconds
 
 
+def ease_cooldown(platform, wait=(120, 300), now=None):
+    """人已经过了验证：冷却缩短到几分钟，命中次数照留，再弹还是翻倍；返回还要等几秒"""
+    now = time.time() if now is None else now
+    path = state_path(platform)
+    try:
+        with locked(path):
+            state = read_state(path)
+            until = min(number(state.get('blocked_until')), now + random.uniform(*wait))
+            write_state(path, {**state, 'blocked_until': until})
+    except (OSError, Timeout):
+        return MAX_COOLDOWN_SECONDS
+    return max(0, math.ceil(until - now))
+
+
 # 时间到、预算用完、被要求停下：不是故障，后面的也不用再试
 ENDED_CODES = ('CANCELLED', 'DEADLINE_REACHED', 'BUDGET_EXHAUSTED')
-THROTTLE_CODES = ('FEED_BUSY', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN', 'SEARCH_VERIFICATION_REQUIRED')
+THROTTLE_CODES = ('FEED_BUSY', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN', 'RESTING', 'SEARCH_VERIFICATION_REQUIRED')
 
 
 def throttle_detail(error):

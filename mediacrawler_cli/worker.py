@@ -95,9 +95,9 @@ async def execute(request, emit):
                 if browser:
                     browser.close()
                     if cdp:
-                        # 记下鼠标停在哪，下一条命令从那里接着动
+                        # 记下鼠标停在哪、眼前的看到几点，下一条命令从这里接着
                         from mediacrawler_cli import chrome
-                        chrome.update(cdp['session'], mouse=browser.hand.at)
+                        chrome.update(cdp['session'], mouse=browser.hand.at, look_until=browser.look_until)
                 # 常驻浏览器只断开连接，不关；自己拉起的才关
                 if cdp:
                     await attached['browser'].close()
@@ -107,7 +107,8 @@ async def execute(request, emit):
             def create_crawler(context):
                 page = attached.get('page') or context.pages[0]
                 # 常驻浏览器上次已经停在平台网站上，就不再回首页重开
-                crawler = DesktopCrawler({**request, '_defer_enrichment': True, 'reusePage': bool(cdp)}, page, emit)
+                crawler = DesktopCrawler({**request, '_defer_enrichment': True, 'reusePage': bool(cdp),
+                                          **({'mouse': cdp.get('mouse'), 'lookUntil': cdp.get('look_until')} if cdp else {})}, page, emit)
                 from mediacrawler_cli.results import CLIResultStore
                 crawler.store = CLIResultStore(request['platform'], request['limit'], emit,
                                                request.get('comments', False), request.get('include_source', False))

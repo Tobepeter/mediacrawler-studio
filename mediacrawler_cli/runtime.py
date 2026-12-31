@@ -48,13 +48,13 @@ def running(data_dir, platform, profile):
     return None
 
 
-def browse_mode(request):
+def browse_mode(request, resident):
     """没指定就按动作选：抖音看推荐、作品、评论、博主走页面，搜索和其他平台走接口"""
     asked = request.get('browse') or 'auto'
     if asked != 'auto':
         return asked
     looking = request['action'] in ('feed', 'comments') or request['action'] in ('collect', 'download') and request.get('mode') in ('link', 'creator')
-    return 'human' if request['platform'] == 'dy' and request.get('cdp') and looking else 'api'
+    return 'human' if request['platform'] == 'dy' and resident and looking else 'api'
 
 
 def visits_platform(request):
@@ -64,14 +64,25 @@ def visits_platform(request):
             and not (request['action'] == 'download' and request.get('records')))
 
 
-def refuse_in_cooldown(request, run_id):
-    """冷却中直接拒绝，不开浏览器；常驻窗口还开着时，连查登录的请求也不发"""
+def refuse_early(request, run_id):
+    """冷却中、走页面逛够了，都直接拒绝，不开浏览器；常驻窗口还开着时，连查登录的请求也不发"""
+    from desktop.browse.stroll import Stroll
     from desktop.pacing import recheck
     from desktop.paging import CreatorError
     try:
         recheck(request['platform'])
+        if request['browse'] == 'human':
+            Stroll(request['platform']).check()
     except CreatorError as error:
         raise CLIError(error.code, run_id, retry_after=error.retry_after, detail=str(error)) from None
+
+
+def give_way(state, run_id, until):
+    """人正在用这个窗口就不去动它；愿意等的（--lock-timeout）等到人停手"""
+    while chrome.in_use(state):
+        if time.monotonic() >= until:
+            raise CLIError('WINDOW_IN_USE', run_id, retry_after=chrome.USING_SECONDS, detail='你正在用采集窗口，这次没有动它；切到别的应用，或停手 1 分钟后再试')
+        time.sleep(2)
 
 
 def recover_locked(base):
@@ -180,20 +191,23 @@ def run(request):
             request['download_dir'] = str(destination)
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
         visiting = visits_platform(request)
+        resident = chrome.enabled(request) and request['action'] != 'network-check' and not (request['action'] == 'download' and request.get('records'))
+        request['browse'] = browse_mode(request, resident)
         if visiting and not request.get('no_throttle'):
             usage = {'groups': {}, 'total': 0, 'budget': request.get('action_budget')}
-            refuse_in_cooldown(request, run_id)
+            refuse_early(request, run_id)
             usage = None
+        if visiting and resident and request['browse'] == 'human':
+            give_way(chrome.read(chrome.session_path(root, request['platform'], profile.name)), run_id, waiting_until)
         # 常驻浏览器由这里（而不是 worker）启动：worker 退出时会结束自己的子进程，浏览器和看门进程要活得比一条命令久
-        if chrome.enabled(request) and request['action'] != 'network-check' and not (request['action'] == 'download' and request.get('records')):
+        if resident:
             session_file = chrome.session_path(root, request['platform'], profile.name)
             try:
                 browser = chrome.ensure(root, request['platform'], profile.name, profile, base)
             except Exception:
                 raise CLIError('BROWSER_START_FAILED', run_id) from None
-            request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position', 'mouse')}
+            request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position', 'mouse', 'look_until')}
             request['cdp']['session'] = str(session_file)
-        request['browse'] = browse_mode(request)
         if visiting:
             stop_at = time.time() + request['timeout'] - min(WIND_DOWN_SECONDS, request['timeout'] * 0.1)
             # 调用方自己给了更早的截止时刻就照它的
@@ -281,7 +295,7 @@ def run(request):
                     print(event.get('message', ''), file=sys.stderr)
                 elif event['type'] == 'failure':
                     # 停下或到时间后，上层可能把拒绝包成别的错；但验证、冷却、掉登录要照实说
-                    if event['code'] not in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'AUTH_REQUIRED'):
+                    if event['code'] not in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'RESTING', 'AUTH_REQUIRED'):
                         if stopped:
                             raise CLIError('CANCELLED', run_id)
                         if expired or (event['code'] == 'DEADLINE_REACHED' and winding_down):
@@ -325,6 +339,9 @@ def run(request):
             if session_file:
                 verification = error is not None and error.code in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED')
                 state = chrome.update(session_file, last_active=time.time(), fresh=False, verification=verification)
+                if state and verification:
+                    from mediacrawler_cli import verify
+                    verify.call_human(session_file, state)
                 # 停在验证页的、session open 打开的不关，留给人用；退出登录要删资料目录，先关浏览器
                 if state and ((request.get('close') and not verification and not state.get('hold')) or request['action'] == 'logout'):
                     chrome.close(state, session_file)

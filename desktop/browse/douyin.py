@@ -4,12 +4,15 @@
 区别是数据来自页面自己加载的响应，不另外发请求。所有动作先在 desktop.pacing 排队"""
 import random
 import re
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
+from desktop.browse import look
 from desktop.browse.hand import CannotClick, Hand
 from desktop.browse.site import Site, pause
-from desktop.pacing import THROTTLE_CODES, has_spare_time, reporter, visit
+from desktop.browse.stroll import Stroll
+from desktop.pacing import THROTTLE_CODES, has_spare_time, linger, reporter, visit
 from desktop.paging import CreatorError
 
 HOME = 'https://www.douyin.com/jingxuan'
@@ -48,6 +51,8 @@ class DouyinBrowser:
         self.hand = Hand(self.page, runner.request.get('mouse'))
         self.comments = {}  # 见过的评论，有的回复直接随评论给出
         self.site = Site(self.page, self.hand, KINDS, self.note)
+        self.stroll = Stroll('dy')
+        self.look_until = runner.request.get('lookUntil') or 0  # 眼前这样东西看到几点
         self.opened, self.glanced = '', False
         for name in FROM_API:
             setattr(self, name, getattr(api, name))
@@ -71,7 +76,9 @@ class DouyinBrowser:
             async with self.step('feed'):
                 await self.site.open(HOME)
                 load = await self.site.wait(wanted, 15) or await self.missing('推荐')
-        return merge(load, await self.following(wanted), 'aweme_list')
+        page = merge(load, await self.following(wanted), 'aweme_list')
+        self.look(look.cards(len(page['aweme_list'])))
+        return page
 
     # 作品
 
@@ -88,7 +95,9 @@ class DouyinBrowser:
                 load = await self.site.wait(found, 3)
                 if not load:
                     return {}
-            return load.data['aweme_detail'] if load else await self.missing('作品')
+            detail = load.data['aweme_detail'] if load else await self.missing('作品')
+        self.look(look.work(detail))
+        return detail
 
     async def record(self, url):
         """只看评论时不用取详情，认出是哪条作品就够"""
@@ -102,7 +111,9 @@ class DouyinBrowser:
     async def get_aweme_comments(self, aweme_id, cursor=0):
         mine = lambda load: load.kind == 'comments' and load.query.get('aweme_id') == aweme_id
         load = await self.listing(self.work_url(aweme_id), 'detail', 'comment', mine, 'cursor', str(cursor or 0), '评论')
-        return merge(load, await self.following(mine), 'comments')
+        page = merge(load, await self.following(mine), 'comments')
+        self.look(look.comments(page['comments']))
+        return page
 
     async def get_sub_comments(self, aweme_id, comment_id, cursor=0):
         """滑到那条评论，点“展开回复”；评论元素上带着编号，不会点错"""
@@ -131,7 +142,8 @@ class DouyinBrowser:
                 async with self.step('comment'):
                     load = await self.expand(more, mine)
                 if load.query.get('cursor', '0') == wanted:
-                    return merge(load, [], 'comments')
+                    self.look(look.comments(load.data.get('comments') or []))
+                    return load.data
                 if not load.data.get('has_more'):
                     break
         if load and not load.data.get('has_more'):
@@ -176,6 +188,7 @@ class DouyinBrowser:
         # 多加载的几页留在手里，下一次直接取，翻页位置不会跳
         mine = lambda load: load.kind == 'posts' and load.query.get('sec_user_id') == sec_user_id
         load = await self.listing(self.creator_url(sec_user_id), 'creator', 'creator_page', mine, 'max_cursor', str(max_cursor or 0), '作品列表')
+        self.look(look.cards(len(load.data.get('aweme_list') or [])))
         return load.data
 
     # 共用
@@ -223,7 +236,7 @@ class DouyinBrowser:
             return
         self.glanced = True
         try:
-            async with visit('dy', 'feed_page', self.report, 3):
+            async with self.step('feed_page', 3):
                 await self.hand.rest()
                 for _ in range(random.randint(1, 3)):
                     await self.hand.flick(random.randint(300, 700))
@@ -231,14 +244,19 @@ class DouyinBrowser:
         except CreatorError as error:
             if error.code not in THROTTLE_CODES:
                 raise
-        await self.check()
 
     @asynccontextmanager
-    async def step(self, group):
-        """一个访问动作：先排队，做完看一眼有没有弹验证"""
-        async with visit('dy', group, self.report, self.limit):
+    async def step(self, group, limit=None):
+        """一个访问动作：看完手上的、确认还没逛太久，再排队去做；做完看一眼有没有弹验证"""
+        self.stroll.check()
+        await linger('dy', self.look_until, self.report)
+        async with visit('dy', group, self.report, self.limit if limit is None else limit):
+            self.stroll.turn()
             yield
             await self.check()
+
+    def look(self, seconds):
+        self.look_until = max(self.look_until, time.time() + seconds)
 
     async def check(self):
         await self.site.check('dy', '抖音', self.runner.emit)

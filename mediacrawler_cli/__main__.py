@@ -24,12 +24,14 @@ app.add_typer(rate, name='rate')
 
 @rate.command('status')
 def rate_status(platform: Optional[str] = typer.Option(None, help='不传时列出所有平台')):
-    """各平台 10 分钟额度的已用和剩余，以及冷却秒数；只读本地状态，不发请求、不占额度"""
+    """各平台 10 分钟额度的已用和剩余，以及冷却秒数；抖音另有连续逛了多久、今天做了多少动作；只读本地状态，不发请求、不占额度"""
+    from desktop.browse.stroll import Stroll
     from desktop.pacing import quota
     if platform and platform not in PLATFORMS:
         raise typer.BadParameter('平台：' + ', '.join(PLATFORMS))
     for name in [platform] if platform else PLATFORMS:
-        typer.echo(json.dumps(quota(name), ensure_ascii=False))
+        extra = {'stroll': Stroll(name).status()} if name == 'dy' else {}
+        typer.echo(json.dumps({**quota(name), **extra}, ensure_ascii=False))
 
 
 def skill_path():
@@ -193,10 +195,10 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
         message = messages.get(error.code) or error.detail or error.code
         typer.echo(json.dumps({'code': error.code, 'message': message,
                                **({'detail': error.detail} if error.detail and error.detail != message else {}),
-                               'retryable': error.code in ('PROFILE_BUSY', 'PLATFORM_ERROR', 'PARTIAL_RESULT', 'stt_busy', 'SEARCH_VERIFICATION_REQUIRED', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN'), 'run_id': error.run_id,
+                               'retryable': error.code in ('PROFILE_BUSY', 'WINDOW_IN_USE', 'RESTING', 'PLATFORM_ERROR', 'PARTIAL_RESULT', 'stt_busy', 'SEARCH_VERIFICATION_REQUIRED', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN'), 'run_id': error.run_id,
                                **({'candidates': error.candidates} if error.candidates else {}),
                                **({'retry_after': error.retry_after} if error.retry_after else {})}, ensure_ascii=False), err=True)
-        raise typer.Exit({'AUTH_REQUIRED': 3, 'PROFILE_BUSY': 4, 'TASK_TIMEOUT': 6, 'CANCELLED': 130}.get(error.code, 5))
+        raise typer.Exit({'AUTH_REQUIRED': 3, 'PROFILE_BUSY': 4, 'WINDOW_IN_USE': 4, 'TASK_TIMEOUT': 6, 'CANCELLED': 130}.get(error.code, 5))
     except ValueError as error:
         raise typer.BadParameter(str(error)) from None
 
@@ -639,7 +641,7 @@ def session_open(platform: str = typer.Option(...), profile: str = 'default', da
             chrome.ensure(root, platform, directory.name, directory, base, sound=sound)
             # 先标上再挪窗口：挪不动也不影响留着；fresh 去掉，后面的命令就不会把它收回角落
             state = chrome.update(path, hold=True, fresh=False)
-            chrome.center(state)
+            chrome.place(state, chrome.middle(state['window']))
     except Timeout:
         typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile, data_dir), 'retryable': True}, ensure_ascii=False), err=True)
         raise typer.Exit(4)
