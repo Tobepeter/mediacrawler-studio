@@ -441,7 +441,7 @@ def test_feed_shares_one_sub_budget_with_its_opens(runner, monkeypatch):
     calls = fake_cli(runner, monkeypatch, lambda args: (page([card(5)], 'n') if args[0] == 'feed' else json.dumps(card(5)), None), used=1)
     session = runner.Session(runner.fresh_state(), CONFIG, 'dy', 24)
     runner.scroll_feed(session, CONFIG['topics'])
-    assert [(args[0], allowance(args)) for args in calls][:2] == [('feed', 6), ('collect', 5)]
+    assert [(args[0], allowance(args)) for args in calls][:3] == [('feed', 6), ('feed', 5), ('collect', 4)]
     assert not session.exhausted
 
 
@@ -633,11 +633,11 @@ def test_transcribe_media_unavailable_sends_item_back_to_refresh(runner, monkeyp
     assert [args[0] for args in calls] == ['collect', 'transcribe'] and meta['transcript'] and meta['tries'] == 0
 
 
-def test_round_ends_by_closing_browser_unless_verification_is_showing(runner, monkeypatch):
+def test_round_leaves_browser_to_idle_timer(runner, monkeypatch):
     state = runner.fresh_state()
     fake_cli(runner, monkeypatch, lambda args: (page([card(1)]), None))
     runner.run_platform(state, CONFIG, 'dy')
-    assert runner.closes == [['session', 'close', '--platform', 'dy']]
+    assert runner.closes == []
     runner.clock_state['t'] += runner.DAY
     runner.platform_state(state, 'dy')['next_run_at'] = 0
     fake_cli(runner, monkeypatch, lambda args: ('', {'code': 'SEARCH_VERIFICATION_REQUIRED'}))
@@ -734,3 +734,51 @@ def test_processing_still_runs_after_search_used_up_the_time(runner, monkeypatch
     assert int(calls[0][calls[0].index('--stop-at') + 1]) == int(runner.now() + runner.PROCESS_SECONDS)
     monkeypatch.setattr(runner, 'in_quiet', lambda config, moment: True)
     assert str(session.call(['transcribe'], 60)[1]) == '进入静默时段'
+
+
+@pytest.mark.parametrize('platform', ['bili', 'xhs'])
+def test_finish_list_before_detail_replaces_page_snapshot(runner, monkeypatch, platform):
+    monkeypatch.setattr(runner, 'OPEN_PER_PAGE', ([1], [1]))
+    monkeypatch.setattr(runner, 'READ_COMMENTS', 1)
+    session = runner.Session(runner.fresh_state(), CONFIG, platform, 24)
+    cards = [dict(card(i), id=f'{platform}:{i}', platform=platform) for i in (1, 2)]
+
+    def respond(args):
+        if args[0] == 'search':
+            return (page(cards[1:]) if '--cursor' in args else page(cards[:1], 'next')), None
+        if args[0] == 'collect':
+            return json.dumps(next(c for c in cards if c['url'] in args)), None
+        return page([]), None
+
+    calls = fake_cli(runner, monkeypatch, respond)
+    runner.search_keyword(session, CONFIG['topics'][0], '冬季露营 保暖')
+    assert [a[0] for a in calls] == ['search', 'search', 'collect', 'comments', 'collect', 'comments']
+    assert session.state['keywords']['露营']['冬季露营 保暖']['stats'][platform] == [1, 2]
+
+
+def test_unstarted_search_does_not_consume_keyword(runner, monkeypatch):
+    session = runner.Session(runner.fresh_state(), CONFIG, 'dy', 8)
+    session.used = 6
+    calls = fake_cli(runner, monkeypatch, lambda args: (page([]), None))
+    with pytest.raises(runner.Stop):
+        runner.search_keyword(session, CONFIG['topics'][0], '冬季露营 保暖')
+    assert calls == [] and 'dy' not in runner.bank(session.state, CONFIG['topics'][0])['冬季露营 保暖']['last']
+
+
+@pytest.mark.parametrize('status', ['invalid', '[{"platform":"dy","profile":"default","alive":true}]'])
+def test_tick_defers_if_profile_busy_or_status_unavailable(runner, monkeypatch, status):
+    state = runner.fresh_state()
+    calls = fake_cli(runner, monkeypatch, lambda args: (status, None))
+    runner.run_due(state, CONFIG)
+    assert calls == [['session', 'status']]
+    assert state['batches'] == 0 and state['next_run_at'] == runner.now() + 900
+    assert runner.closes == []
+
+
+def test_tick_ignores_unrelated_sessions(runner, monkeypatch):
+    state = runner.fresh_state()
+    windows = [dict(platform='dy', profile='other', alive=True), dict(platform='bili', profile='default', alive=True)]
+    calls = fake_cli(runner, monkeypatch, lambda args: (json.dumps(windows) if args[0] == 'session' else page([]), None))
+    runner.run_due(state, CONFIG)
+    assert [a[0] for a in calls] == ['session', 'search']
+    assert state['batches'] == 1 and runner.closes == []

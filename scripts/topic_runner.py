@@ -710,6 +710,7 @@ class Session:
         save_json(STATE, self.state)
         log('action', platform=self.platform, session=self.id, action=args[0], allowance=allowance, used=usage, unknown=unknown,
             groups=(LAST_SUMMARY.get('usage') or {}).get('groups'), run_id=LAST_SUMMARY.get('run_id'),
+            browse=LAST_SUMMARY.get('browse'),
             started=datetime.fromtimestamp(started).isoformat(timespec='seconds'), seconds=round(now() - started), code=top.get('code'))
         if message:
             notify(message)
@@ -892,31 +893,41 @@ def file_cards(session, topic, keyword, rows, source='search'):
 
 
 def search_keyword(session, topic, keyword):
-    """搜一个词：一页一页看卡片，挑相关的点开；翻页位置只在这一轮里有效，收益低了就不翻"""
+    """先连着取完同一个词的列表，再开详情。单独的详情和评论命令会改变原页面及最近一份快照。"""
     cursor, low, gained = None, 0, 0
-    for index in range(PAGES_PER_KEYWORD):
-        if index:
-            pause()
-        args = ['search', '--platform', session.platform, '--format', 'json', '--cards', '--max-pages', '1', '--limit', '50']
-        stdout, stop = session.call(args + (['--cursor', cursor] if cursor else ['--query', keyword]), 900)
-        rows, cursor, more = parse_page(stdout)
-        scored, new_relevant = file_cards(session, topic, keyword, rows)
-        gained += new_relevant
-        log('search', platform=session.platform, session=session.id, topic=topic['name'], keyword=keyword, page=index + 1,
-            got=len(rows), new_relevant=new_relevant, relevant=sum(1 for v, _ in scored if v >= RELEVANT))
-        if stop:
-            raise stop
+    pages = []
+    try:
+        for index in range(PAGES_PER_KEYWORD):
+            if index:
+                pause(short=True)
+            args = ['search', '--platform', session.platform, '--format', 'json', '--cards', '--max-pages', '1', '--limit', '50']
+            stdout, stop = session.call(args + (['--cursor', cursor] if cursor else ['--query', keyword]), 900)
+            rows, cursor, more = parse_page(stdout)
+            if stop and not rows:
+                raise stop
+            scored, new_relevant = file_cards(session, topic, keyword, rows)
+            pages.append(scored)
+            gained += new_relevant
+            log('search', platform=session.platform, session=session.id, topic=topic['name'], keyword=keyword, page=index + 1,
+                got=len(rows), new_relevant=new_relevant, relevant=sum(1 for v, _ in scored if v >= RELEVANT))
+            if stop:
+                raise stop
+            low = low + 1 if not rows or new_relevant / len(rows) < LOW_YIELD else 0
+            if not more or not cursor or gained >= ENOUGH_NEW or low >= 2:
+                break
+    finally:
+        # 登录、占用或预算不足时，没搜成的词不能记成“搜过，零收获”
+        if pages:
+            searched(session.state, topic, session.platform, keyword, gained)
+    for scored in pages:
         maybe_open(session, topic, keyword, scored)
-        low = low + 1 if not rows or new_relevant / len(rows) < LOW_YIELD else 0
-        if not more or not cursor or gained >= ENOUGH_NEW or low >= 2:
-            return
 
 
 def scroll_feed(session, topics):
     """刷一会儿首页推荐：整轮共用一份子预算（四分之一）和页数，推荐里点开的也从这里扣；
     和题目相关的收进题目（来源记“推荐”），够相关的点开；这一页没有相关的就不翻了"""
     try:
-        cursor = None
+        cursor, pages = None, []
         while session.feed_pages > 0 and session.feed_left > 0:
             session.feed_pages -= 1
             before = session.used
@@ -933,11 +944,13 @@ def scroll_feed(session, topics):
             log('feed', platform=session.platform, session=session.id, got=len(cards), relevant=sum(len(r) for _, r in best.values()), new_relevant=gained)
             if stop:
                 raise stop
-            for topic, rows in best.values():
-                maybe_open(session, topic, '首页推荐', [(score(card, topic), card) for card in rows], cap=lambda: session.feed_left)
+            pages.extend(best.values())
             if not best or not cursor:
-                return
-            pause(short=True)
+                break
+            if session.feed_pages and session.feed_left > 0:
+                pause(short=True)
+        for topic, rows in pages:
+            maybe_open(session, topic, '首页推荐', [(score(card, topic), card) for card in rows], cap=lambda: session.feed_left)
     except BranchDone:
         return
 
@@ -1102,15 +1115,12 @@ def run_platform(state, config, platform):
         for index, (topic, keyword) in enumerate(keywords):
             if index:
                 pause()
-            before = session.new_relevant
             try:
                 search_keyword(session, topic, keyword)
             except Stop:
                 # 预算在还有词没搜时用完，说明需求还在，可以作为加预算的依据
                 session.pending = session.exhausted and index < len(keywords) - 1
                 raise
-            finally:
-                searched(state, topic, platform, keyword, session.new_relevant - before)
             if random.random() < FEED_AGAIN:
                 pause(short=True)
                 scroll_feed(session, topics)
@@ -1123,7 +1133,7 @@ def run_platform(state, config, platform):
         except Stop as stop:
             if session.failed or not session.reason:
                 session.reason = str(stop)
-    close_browser(session)
+    # 由 CLI 的空闲计时器释放，避免在本轮结束时关掉用户中途接手的窗口
     clean = not session.failed and not session.unknown and session.used > 0
     if clean:
         info['failures'] = 0
@@ -1138,11 +1148,18 @@ def run_platform(state, config, platform):
         reason=session.reason, clean=clean)
 
 
-def close_browser(session):
-    """一轮结束像人一样关掉浏览器；停在验证页的留着，给人手动处理，看门进程过一阵也会关"""
-    if session.failed in RISK:
-        return
-    run_cli(['session', 'close', '--platform', session.platform], 60)
+def occupied(platform):
+    """只读本机状态。定时任务不接管已有的默认窗口，无法确认时也让位。"""
+    code, stdout, _ = run_cli(['session', 'status'], 60)
+    try:
+        windows = json.loads(stdout)
+    except ValueError:
+        windows = None
+    if code or not isinstance(windows, list) or not all(isinstance(w, dict) for w in windows):
+        return '无法确认采集窗口状态'
+    if any(w.get('platform') == platform and w.get('profile') == 'default' and w.get('alive') for w in windows):
+        return '已有采集窗口'
+    return None
 
 
 def schedule_next(info, config):
@@ -1170,6 +1187,12 @@ def run_due(state, config, only=None, manual=False):
             pause()
         info = platform_state(state, platform)
         try:
+            if not manual and now() >= info['paused_until'] and not in_quiet(config, datetime.now()):
+                reason = occupied(platform)
+                if reason:
+                    log('skip', platform=platform, reason=reason)
+                    info['next_run_at'] = now() + 900
+                    continue
             run_platform(state, config, platform)
         except OSError as error:
             # 多半是状态存不下：不能再继续跑，免得记不住预算和暂停
