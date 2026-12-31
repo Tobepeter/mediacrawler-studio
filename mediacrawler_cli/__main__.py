@@ -195,7 +195,7 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
         message = messages.get(error.code) or error.detail or error.code
         typer.echo(json.dumps({'code': error.code, 'message': message,
                                **({'detail': error.detail} if error.detail and error.detail != message else {}),
-                               'retryable': error.code in ('PROFILE_BUSY', 'WINDOW_IN_USE', 'RESTING', 'PLATFORM_ERROR', 'PARTIAL_RESULT', 'stt_busy', 'SEARCH_VERIFICATION_REQUIRED', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN'), 'run_id': error.run_id,
+                               'retryable': error.code in ('PROFILE_BUSY', 'WINDOW_IN_USE', 'RESTING', 'NOT_REACHED', 'PLATFORM_ERROR', 'PARTIAL_RESULT', 'stt_busy', 'SEARCH_VERIFICATION_REQUIRED', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN'), 'run_id': error.run_id,
                                **({'candidates': error.candidates} if error.candidates else {}),
                                **({'retry_after': error.retry_after} if error.retry_after else {})}, ensure_ascii=False), err=True)
         raise typer.Exit({'AUTH_REQUIRED': 3, 'PROFILE_BUSY': 4, 'WINDOW_IN_USE': 4, 'TASK_TIMEOUT': 6, 'CANCELLED': 130}.get(error.code, 5))

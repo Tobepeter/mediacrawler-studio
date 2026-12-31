@@ -84,16 +84,21 @@ class FakePage:
     def remove_listener(self, event, handler):
         self.handlers.remove(handler)
 
-    async def at_bottom(self):
-        return False
+    async def roll(self, ready):
+        while self.pages:
+            await self.hand.flick(300)
+            found = await ready(0.01)
+            if found:
+                return found
+        return None
 
     async def check(self):
         if self.captcha:
             raise CreatorError('SEARCH_VERIFICATION_REQUIRED', '要求验证', retry_after=1800)
 
-    async def missing(self, name):
+    async def missing(self, name, why):
         await self.check()
-        raise CreatorError('PAGE_CHANGED', name)
+        raise CreatorError('PAGE_CHANGED', f'{name}：{why}')
 
 
 def runner(page, limit=50, max_pages=1):
@@ -180,11 +185,13 @@ def test_no_results_after_enter_is_an_error_not_the_end(quick, monkeypatch):
     assert error.value.code == 'PAGE_CHANGED'
 
 
-def test_ends_when_scrolling_brings_nothing_new(quick, monkeypatch):
-    monkeypatch.setattr(dy_browse, 'SCROLL_SECONDS', 0.05)
-    page = FakePage([body([1])])
-    saved, last = run(runner(page, max_pages=2))
-    assert saved == ['1'] and last == {'has_more': False, 'next_cursor': None}
+def test_bottom_without_the_promised_page_is_not_the_end(quick):
+    job = runner(FakePage([body([1])]), max_pages=2)
+    with pytest.raises(CreatorError, match='上一页说还有') as error:
+        run(job)
+    # 已经拿到的和续页位置都在，下次接着来
+    assert error.value.code == 'PAGE_CHANGED' and job.store.ids == {'1'}
+    assert [detail for kind, detail in job.events if kind == 'page'][-1]['has_more']
 
 
 def test_respects_limit_inside_a_page(quick):

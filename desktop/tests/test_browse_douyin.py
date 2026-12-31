@@ -199,14 +199,52 @@ async def test_reaches_a_target_far_above_and_gives_up_when_stuck(world):
     await page.set_content('<style>body{margin:0}</style><button id="top" style="margin-top:900px">上面</button><div style="height:16000px"></div>'
                            '<div id="fixed" style="position:fixed;top:-500px">够不着</div>')
     await page.evaluate('scrollTo(0, 14000)')
-    assert await hand.reach(page.locator('#top'))
+    await hand.reach(page.locator('#top'))
+    assert (await page.locator('#top').bounding_box())['y'] > 0
     flicks, flick = [], hand.flick
 
     async def count(distance):
         flicks.append(distance)
         await flick(distance)
     hand.flick = count
-    assert not await hand.reach(page.locator('#fixed')) and len(flicks) <= 4
+    with pytest.raises(CannotClick, match=r'滑了 4 下，还差 \d+ 像素'):
+        await hand.reach(page.locator('#fixed'))
+    # 贴着页面边、滑不到中段，但看得见，照样能点
+    await page.set_content('<button id="edge" style="position:fixed;top:2px">边上</button>')
+    await hand.reach(page.locator('#edge'))
+
+
+async def test_scroll_says_why_it_stopped(world):
+    """滑不动、认不出数据，都不能当成到底了"""
+    browser = world.visit()
+    await browser.get_home_feed()
+    kinds, browser.site.kinds = browser.site.kinds, {'feed': '/renamed'}
+    with pytest.raises(CreatorError, match='认不出数据，格式可能变了；收到过 feed') as error:
+        await browser.get_home_feed(page=2)
+    assert error.value.code == 'PAGE_CHANGED'
+    browser.site.kinds = kinds
+    await browser.get_home_feed()
+    await world.page.evaluate("addEventListener('wheel', event => event.preventDefault(), {passive: false})")
+    with pytest.raises(CreatorError, match=r'停在 \d+/\d+ 像素，没到底却滑不动'):
+        await browser.get_home_feed(page=2)
+
+
+async def test_far_comment_is_not_reported_as_deleted(world, monkeypatch):
+    monkeypatch.setattr(douyin, 'FIND_PAGES', 1)
+    codes = []
+    for _ in range(6):
+        try:
+            assert (await world.visit().get_sub_comments('77', '122'))['comments'] == []
+            break
+        except CreatorError as error:
+            codes.append(error.code)
+    # 每次接着上次的位置往下找，最后找到
+    assert codes and set(codes) == {'NOT_REACHED'} and len(codes) < 6
+    assert [name for name, _ in world.fake.requests].count('aweme/detail') == 1  # 一直用同一个页面，没有重开
+    monkeypatch.setattr(douyin, 'FIND_PAGES', 12)
+    with pytest.raises(CreatorError, match='翻到底也没有') as error:
+        await world.visit().get_sub_comments('77', '999')
+    assert error.value.code == 'NOT_FOUND'
 
 
 async def test_open_survives_the_page_leaving_by_itself(world):
@@ -261,12 +299,15 @@ async def test_resting_stops_before_touching_the_page(world, monkeypatch):
     assert error.value.code == 'RESTING' and not world.fake.requests and not world.turns
 
 
-async def test_unknown_position_is_refused(world, monkeypatch):
+async def test_unknown_position_is_refused_only_at_the_real_end(world, monkeypatch):
+    with pytest.raises(CreatorError) as error:
+        await world.visit().get_user_aweme_posts('MS4w', '12345')
+    assert error.value.code == 'INVALID_CURSOR'
     browser = world.visit()
     monkeypatch.setattr(browser.site, 'scroll', AsyncMock(return_value=None))
-    with pytest.raises(CreatorError) as error:
+    with pytest.raises(CreatorError, match='页面说还有') as error:
         await browser.get_user_aweme_posts('MS4w', '12345')
-    assert error.value.code == 'INVALID_CURSOR'
+    assert error.value.code == 'PAGE_CHANGED'
 
 
 async def test_feed_scrolls_on_and_starts_over(world):
@@ -296,7 +337,7 @@ async def test_missing_data_is_reported_not_fetched_from_api(world, monkeypatch)
     world.fake.blank = True
     with pytest.raises(CreatorError) as error:
         await browser.get_video_by_id('78')
-    assert error.value.code == 'PAGE_CHANGED'
+    assert error.value.code == 'PAGE_CHANGED' and '没收到任何认识的数据' in str(error.value)
     assert not any(getattr(world.api, name).await_count for name in douyin.FROM_API)
 
 

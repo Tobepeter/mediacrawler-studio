@@ -14,6 +14,8 @@ UNDER = """(el, [x, y]) => {
   return /follow|digg|like|collect|share/.test(mark) ? '会改动账号：' + mark : ''
 }"""
 
+STILL = 4  # 连着几下没进展，才算滑不动
+
 
 class CannotClick(Exception):
     """目标看不见、被盖住或不该点"""
@@ -101,23 +103,26 @@ class Hand:
             await self.page.mouse.wheel(0, sign * part)
             await asyncio.sleep(random.uniform(0.012, 0.022))
 
-    async def reach(self, target, tries=80):
-        """滑到目标露在屏幕中段；隔得远也一直滑，连着几下都不动才算滑不到，返回 False"""
+    async def reach(self, target):
+        """滑到目标露在屏幕中段。不限次数，只看有没有离得更近；连着几下没进展就报还差多远"""
         await self.rest()
-        stuck, last = 0, None
-        for _ in range(tries):
+        best, still, flicks = math.inf, 0, 0
+        while True:
             box = await target.bounding_box()
             if not box:
-                return False
+                raise CannotClick('要点的东西从页面上消失了')
             _, height = await self.view()
-            if height * 0.15 < box['y'] and box['y'] + min(box['height'], 60) < height * 0.85:
-                return True
-            stuck = stuck + 1 if last is not None and abs(box['y'] - last) < 2 else 0
-            if stuck >= 3:
-                return False
-            last = box['y']
-            gap = box['y'] - height * random.uniform(0.35, 0.6)
+            top, bottom = box['y'], box['y'] + min(box['height'], 60)
+            if height * 0.15 < top and bottom < height * 0.85:
+                return
+            away = abs(top - height / 2)
+            still = 0 if away < best - 2 else still + 1
+            best = min(best, away)
+            if still >= STILL:
+                if 0 < top and bottom < height:
+                    return  # 已经在页面边上，滑不到中段，但看得见
+                raise CannotClick(f'滑了 {flicks} 下，还差 {round(away)} 像素就滑不动了')
             far = random.uniform(600, 1100)
-            await self.flick(max(min(gap, far), -far))
+            await self.flick(max(min(top - height * random.uniform(0.35, 0.6), far), -far))
+            flicks += 1
             await asyncio.sleep(random.uniform(0.3, 0.8))
-        return False

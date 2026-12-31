@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -229,6 +230,17 @@ def report_usage(emit):
     emit('usage', **usage())
 
 
+def place_of(error):
+    """没料到的错误：只说类型和出在自己代码的哪一行，不带原文，原文里可能有签名链接和令牌"""
+    import traceback
+    own = [frame for frame in traceback.extract_tb(error.__traceback__) if re.search(r'(^|/)(desktop|mediacrawler_cli|media_platform)/', frame.filename) and 'site-packages' not in frame.filename]
+    place = ''
+    if own:
+        name = re.search(r'(desktop|mediacrawler_cli|media_platform)/.*', own[-1].filename).group(0)
+        place = f'，在 {name}:{own[-1].lineno}'
+    return f'程序没料到的错误：{type(error).__name__}{place}'
+
+
 def main(path):
     import logging
     logging.disable(logging.CRITICAL)
@@ -268,7 +280,7 @@ def main(path):
         code = error.code if isinstance(error, CreatorError) else 'CANCELLED' if isinstance(error, asyncio.CancelledError) else str(error)
         if not code.isupper() or len(code) > 60:
             code = 'PLATFORM_ERROR'
-        # 只透传自己写的说明；第三方异常的文案里可能带签名链接和令牌
-        message = str(error)[:300] if type(error) in (CreatorError, RuntimeError) else None
+        # 只透传自己写的说明
+        message = str(error)[:300] if type(error) in (CreatorError, RuntimeError) else None if isinstance(error, asyncio.CancelledError) else place_of(error)
         emit('failure', code=code, message=message, candidates=getattr(error, 'candidates', []), retry_after=getattr(error, 'retry_after', None))
         raise SystemExit(1)

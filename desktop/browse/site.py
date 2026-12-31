@@ -2,22 +2,30 @@
 import asyncio
 import random
 import time
+from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlparse
 
 from playwright.async_api import Error as PlaywrightError
 
+from desktop.browse.hand import STILL
 from desktop.pacing import start_cooldown
 from desktop.paging import CreatorError
 
-# 鼠标所在的那个滚动区到底了没有
-AT_BOTTOM = """([x, y]) => {
+# 鼠标所在的那个滚动区：滑到哪了、露出多高、一共多高
+POSITION = """([x, y]) => {
   let area = document.elementFromPoint(x, y)
   const scrolls = e => e.scrollHeight > e.clientHeight + 40 && /auto|scroll/.test(getComputedStyle(e).overflowY)
   while (area && !scrolls(area)) area = area.parentElement
   area = area || document.scrollingElement
-  return area.scrollTop + area.clientHeight >= area.scrollHeight - 8
+  return [area.scrollTop, area.clientHeight, area.scrollHeight].map(Math.round)
 }"""
+BOTTOM_WAIT = 5  # 到底后再等多久，页面可能还在请求
+UNKNOWN = 3  # 页面长出几次新内容都没认出数据，就算数据格式变了
+
+
+class CannotScroll(Exception):
+    """没到底，却滑不动或认不出新内容"""
 
 
 @dataclass
@@ -26,6 +34,11 @@ class Load:
     kind: str
     query: dict
     data: dict
+
+
+def at_bottom(position):
+    top, view, height = position
+    return top + view >= height - 8
 
 
 async def pause(low, high):
@@ -38,6 +51,7 @@ class Site:
         self.note = note
         self.page, self.hand, self.kinds = page, hand, kinds
         self.loads, self.reading, self.arrived = [], set(), asyncio.Event()
+        self.counts = Counter()
         page.on('response', self.receive)
 
     def close(self):
@@ -64,6 +78,7 @@ class Site:
             load = Load(kind, query, data)
             self.note(load)
             self.loads.append(load)
+            self.counts[kind] += 1
             self.arrived.set()
 
     def take(self, match):
@@ -90,6 +105,7 @@ class Site:
     async def open(self, url):
         """打开一个地址，之前没用掉的数据作废"""
         self.loads.clear()
+        self.counts.clear()
         try:
             await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
         except PlaywrightError as error:
@@ -99,26 +115,46 @@ class Site:
             self.loads.clear()
             await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
 
-    async def scroll(self, match, seconds=40):
-        """像看列表一样往下滑，滑出符合的数据就停；到底了还没有返回 None"""
+    async def scroll(self, match):
+        """像看列表一样往下滑，滑出符合的数据就停；真到底了返回 None"""
+        return await self.roll(lambda seconds: self.wait(match, seconds))
+
+    async def roll(self, ready):
+        """往下滑到 ready 给出东西。不限时长，只看页面：到底才返回 None，滑不动或认不出新内容就抛 CannotScroll"""
         await self.hand.rest()
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
+        flicks, still, grown = 0, 0, 0
+        last = await self.position()
+        while True:
             back = random.random() < 0.06
             await self.hand.flick(-random.randint(90, 240) if back else random.randint(260, 640))
+            flicks += 1
             # 多数扫一眼就接着滑，偶尔停下来看
             slow = random.random() < 0.15
-            load = await self.wait(match, random.uniform(1.8, 4) if slow else random.uniform(0.5, 1.4))
-            if load:
-                return load
-            if await self.at_bottom():
-                load = await self.wait(match, 5)
-                if load or await self.at_bottom():
-                    return load
-        return None
+            found = await ready(random.uniform(1.8, 4) if slow else random.uniform(0.5, 1.4))
+            if found:
+                return found
+            here = await self.position()
+            if at_bottom(here):
+                found = await ready(BOTTOM_WAIT)
+                here = await self.position()
+                if found or at_bottom(here):
+                    return found
+            still = still + 1 if here == last else 0
+            grown += here[2] - last[2] > here[1] / 2
+            last = here
+            where = f'滑了 {flicks} 下，停在 {here[0]}/{here[2]} 像素'
+            if still >= STILL:
+                raise CannotScroll(f'{where}，没到底却滑不动')
+            if grown >= UNKNOWN:
+                raise CannotScroll(f'{where}，页面出了新内容但认不出数据，格式可能变了；{self.received()}')
 
-    async def at_bottom(self):
-        return await self.page.evaluate(AT_BOTTOM, list(self.hand.at))
+    async def position(self):
+        return await self.page.evaluate(POSITION, list(self.hand.at))
+
+    def received(self):
+        """打开这一页以来认出过哪些数据，出错时一看就知道是没收到还是没对上"""
+        got = '、'.join(f'{kind} {count} 份' for kind, count in self.counts.items())
+        return f'收到过 {got}' if got else '没收到任何认识的数据'
 
     async def check(self, platform, name, emit):
         """弹出验证就进冷却并停下，窗口留在验证页给人处理；滑块只由人过"""

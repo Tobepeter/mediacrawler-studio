@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from desktop.browse import look
 from desktop.browse.hand import CannotClick, Hand
-from desktop.browse.site import Site, pause
+from desktop.browse.site import BOTTOM_WAIT, CannotScroll, Site, pause
 from desktop.browse.stroll import Stroll
 from desktop.pacing import THROTTLE_CODES, has_spare_time, linger, reporter, visit
 from desktop.paging import CreatorError
@@ -30,6 +30,8 @@ KINDS = {
 FROM_API = ('search_info_by_keyword', 'resolve_short_url', 'update_cookies', 'pong')
 # 随便看看的概率；只是顺手，时间紧或额度不够就不做
 GLANCE_CHANCE = 0.35
+# 找一条评论一次最多往下翻几页；到了会说明，再运行一次接着找
+FIND_PAGES = 12
 
 
 def gone(load):
@@ -71,11 +73,11 @@ class DouyinBrowser:
         wanted = lambda load: load.kind == 'feed' and load.data.get('aweme_list')
         if page > 1 and self.at(HOME):
             async with self.step('feed_page'):
-                load = await self.site.scroll(wanted) or await self.missing('推荐')
+                load = await self.scroll(wanted, '推荐') or await self.missing('推荐', '滑到底也没有新的')
         else:
             async with self.step('feed'):
                 await self.site.open(HOME)
-                load = await self.site.wait(wanted, 15) or await self.missing('推荐')
+                load = await self.expect(wanted, 15, '推荐')
         page = merge(load, await self.following(wanted), 'aweme_list')
         self.look(look.cards(len(page['aweme_list'])))
         return page
@@ -95,7 +97,9 @@ class DouyinBrowser:
                 load = await self.site.wait(found, 3)
                 if not load:
                     return {}
-            detail = load.data['aweme_detail'] if load else await self.missing('作品')
+            if not load:
+                await self.missing('作品', f'等了 15 秒，{self.site.received()}')
+            detail = load.data['aweme_detail']
         self.look(look.work(detail))
         return detail
 
@@ -130,10 +134,13 @@ class DouyinBrowser:
             if not reuse:
                 async with self.step('detail'):
                     await self.open(url)
-                    await self.site.wait(lambda load: load.kind == 'comments', 12) or await self.missing('评论')
-            if not await self.find(item):
-                raise CreatorError('NOT_FOUND', '没有滑到这条评论，可能已删除或排得太靠后')
-            row = self.comments.get(str(comment_id), {})
+                    await self.expect(lambda load: load.kind == 'comments', 12, '评论')
+            await self.find(item)
+            row = self.comments.get(str(comment_id))
+            if row and not row.get('reply_comment_total') and not await more.count():
+                # 标着没有回复，不用重新打开再找
+                return {'comments': [], 'has_more': 0, 'cursor': cursor}
+            row = row or {}
             total, shown = row.get('reply_comment_total') or 0, row.get('reply_comment') or []
             if wanted == '0' and shown and len(shown) >= total:
                 # 回复都直接显示在评论下面，没有按钮可点
@@ -150,30 +157,33 @@ class DouyinBrowser:
             raise CreatorError('INVALID_CURSOR', '页面里找不到上次的位置，请从第一页重新开始')
         if load or total:
             # 还有没展开的却找不到按钮，不能当成已经到底
-            return await self.missing('回复')
+            return await self.missing('回复', f'评论标着 {total} 条回复，却没有找到展开按钮')
         return {'comments': [], 'has_more': 0, 'cursor': cursor}
 
-    async def find(self, item, pages=12):
-        """往下翻评论，直到出现这一条"""
-        for _ in range(pages):
+    async def find(self, item):
+        """往下翻评论，直到出现这一条；翻到底才说没有"""
+        more = False
+        for _ in range(FIND_PAGES):
             if await item.count():
-                return True
+                return
             async with self.step('comment'):
-                load = await self.site.scroll(lambda load: load.kind == 'comments')
+                load = await self.scroll(lambda load: load.kind == 'comments', '评论')
             if not load:
-                break
+                if more:
+                    await self.missing('评论', f'滑到底了，页面说还有，等了 {BOTTOM_WAIT} 秒没加载出来')
+                raise CreatorError('NOT_FOUND', '评论翻到底也没有这一条，可能已删除')
+            more = load.data.get('has_more')
             await pause(0.5, 1.2)
-        return bool(await item.count())
+        if not await item.count():
+            raise CreatorError('NOT_REACHED', f'往下翻了 {FIND_PAGES} 页还没看到这条评论，不代表没有；再运行一次会从这里接着找')
 
     async def expand(self, button, mine):
         try:
-            if not await self.hand.reach(button):
-                raise CannotClick('滑不到')
+            await self.hand.reach(button)
             await self.hand.click(button)
         except CannotClick as error:
-            self.runner.emit('log', level='warn', event='browse-click', detail={'reason': str(error)})
-            return await self.missing('回复')
-        return await self.site.wait(mine, 10) or await self.missing('回复')
+            await self.missing('回复', error)
+        return await self.expect(mine, 10, '回复')
 
     # 博主
 
@@ -181,8 +191,8 @@ class DouyinBrowser:
         await self.glance()
         async with self.step('creator'):
             await self.open(self.creator_url(sec_user_id))
-            load = await self.site.wait(lambda load: load.kind == 'profile' and load.query.get('sec_user_id') == sec_user_id, 15)
-            return load.data if load else await self.missing('博主资料')
+            load = await self.expect(lambda load: load.kind == 'profile' and load.query.get('sec_user_id') == sec_user_id, 15, '博主资料')
+            return load.data
 
     async def get_user_aweme_posts(self, sec_user_id, max_cursor=''):
         # 多加载的几页留在手里，下一次直接取，翻页位置不会跳
@@ -203,24 +213,33 @@ class DouyinBrowser:
             # 刚打开，第一页还在路上
             load = await self.site.wait(exact, 8)
         elif self.at(url) and wanted != '0':
-            load = await self.scroll_on(paging, mine)
+            load = await self.scroll_on(paging, mine, name)
         if load and exact(load):
             return load
         async with self.step(opening):
             await self.open(url)
-            load = await self.site.wait(mine, 15) or await self.missing(name)
+            load = await self.expect(mine, 15, name)
         while not exact(load):
-            load = await self.scroll_on(paging, mine) if load.data.get('has_more') else None
-            if not load:
+            if not load.data.get('has_more'):
                 raise CreatorError('INVALID_CURSOR', '页面里找不到上次的位置，请从第一页重新开始')
+            load = await self.scroll_on(paging, mine, name) or await self.missing(name, f'滑到底了，页面说还有，等了 {BOTTOM_WAIT} 秒没加载出来')
         return load
 
-    async def scroll_on(self, group, mine):
+    async def scroll_on(self, group, mine, name):
         load = self.site.take(mine)
         if load:
             return load
         async with self.step(group):
-            return await self.site.scroll(mine)
+            return await self.scroll(mine, name)
+
+    async def scroll(self, match, name):
+        try:
+            return await self.site.scroll(match)
+        except CannotScroll as error:
+            await self.missing(name, error)
+
+    async def expect(self, match, seconds, name):
+        return await self.site.wait(match, seconds) or await self.missing(name, f'等了 {seconds} 秒，{self.site.received()}')
 
     async def following(self, mine):
         """同一次滑动里紧跟着加载出来的几页"""
@@ -261,12 +280,12 @@ class DouyinBrowser:
     async def check(self):
         await self.site.check('dy', '抖音', self.runner.emit)
 
-    async def missing(self, name):
-        """该有的数据没出来：先看是不是弹了验证，不是就如实说页面不对，不退回接口"""
+    async def missing(self, name, why):
+        """该有的数据没出来：先看是不是弹了验证，不是就如实说卡在哪，不退回接口"""
         await self.check()
         if self.site.take(gone):
             raise CreatorError('NOT_FOUND', '这条作品不存在、已删除或不可见')
-        raise CreatorError('PAGE_CHANGED', f'抖音页面没有加载出{name}，可以稍后再试；急用可以加 --browse api')
+        raise CreatorError('PAGE_CHANGED', f'抖音页面没有加载出{name}（{why}），可以稍后再试；急用可以加 --browse api')
 
     async def open(self, url):
         await self.site.open(url)

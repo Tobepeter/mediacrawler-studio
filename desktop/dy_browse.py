@@ -10,11 +10,12 @@ from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from desktop.browse import look
 from desktop.browse.hand import CannotClick
+from desktop.browse.site import BOTTOM_WAIT, CannotScroll
 from desktop.pacing import acting, start_cooldown
 from desktop.paging import CreatorError, decode_cursor, encode_cursor
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
-FIRST_WAIT, SCROLL_SECONDS, BOX_WAIT = 20, 75, 5000
+FIRST_WAIT, BOX_WAIT = 20, 5000
 
 
 def parse_body(text):
@@ -112,8 +113,10 @@ async def type_query(browser, query):
     try:
         await box.wait_for(state='visible', timeout=BOX_WAIT)
         await browser.hand.click(box)
-    except (CannotClick, PlaywrightTimeout):
-        await browser.missing('搜索框')
+    except CannotClick as error:
+        await browser.missing('搜索框', error)
+    except PlaywrightTimeout:
+        await browser.missing('搜索框', f'等了 {BOX_WAIT // 1000} 秒')
     keyboard = browser.page.keyboard
     await pause(0.3, 0.9)
     if await box.input_value():
@@ -127,31 +130,18 @@ async def type_query(browser, query):
     await keyboard.press('Enter')
 
 
-async def scroll_for_more(browser, responses, seconds=None):
-    """像看列表一样往下滑，停一停，偶尔停久一点或往回滑一点；页面加载出新的一页就停"""
-    hand, site = browser.hand, browser.site
-    await hand.rest()
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + (seconds or SCROLL_SECONDS)
-    while loop.time() < deadline:
-        roll = random.random()
-        await hand.flick(-random.randint(120, 300) if roll < 0.08 else random.randint(260, 640))
-        found = await responses.next(random.uniform(0.6, 1.6) if roll < 0.8 else random.uniform(2.5, 5))
-        if found:
-            return found
-        if await site.at_bottom():
-            # 到底了还没加载：再等一会儿，页面可能还在请求
-            found = await responses.next(6)
-            if found or await site.at_bottom():
-                return found
-    return None
+async def scroll_for_more(browser, responses):
+    """往下滑到页面加载出新的一页；到底也没有就如实报，不当成搜完了"""
+    try:
+        found = await browser.site.roll(responses.next)
+    except CannotScroll as error:
+        await browser.missing('下一页结果', error)
+    return found or await browser.missing('下一页结果', f'滑到底了，上一页说还有，等了 {BOTTOM_WAIT} 秒没加载出来')
 
 
 async def check_page(runner, response):
     """页面上弹出验证、或接口说要验证：进冷却、报验证，窗口留在验证页给人处理"""
     await runner.browser.check()
-    if response is None:
-        return
     if (response.get('search_nil_info') or {}).get('search_nil_type') == 'verify_check':
         seconds = start_cooldown('dy')
         runner.emit('log', level='warn', event='browse-verification', detail={'url': runner.page.url.split('?')[0]})
@@ -189,15 +179,11 @@ async def human_search(runner, query, cursor, save):
                         response = await responses.next(FIRST_WAIT)
                     if response is None:
                         # 可能是弹了验证，也可能页面没反应，都不能当成没有结果
-                        await browser.missing('搜索结果')
+                        await browser.missing('搜索结果', f'回车后等了 {FIRST_WAIT} 秒')
                 else:
                     async with browser.step('search_page'):
                         response = await scroll_for_more(browser, responses)
                 await check_page(runner, response)
-                if response is None:
-                    # 滑到底也没有新的一页：到头了，或者页面没反应
-                    publish(False)
-                    return
                 # 流式结果可能分几次到，稍等把同一页的剩余部分收齐
                 await asyncio.sleep(1.5)
                 for extra in responses.drain():
