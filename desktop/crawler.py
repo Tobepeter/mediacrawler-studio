@@ -158,8 +158,8 @@ class DesktopCrawler:
         # 先确认登录并收起弹层，头像查询不阻塞登录完成
         confirmed = dict(self.account.profile)
         self.emit("account", profile=confirmed)
-        # 页面已返回资料则直接复用；额外查询最多等待 5 秒，失败仍视为已登录；续采时资料已经有了
-        if not self.request.get("cursor") and not all(self.account.profile.get(key) for key in ("nickname", "avatar")):
+        # 页面已返回资料则直接复用；额外查询最多等待 5 秒，失败仍视为已登录；续采时资料已经有了；走页面时不为头像多发请求
+        if not self.browser and not self.request.get("cursor") and not all(self.account.profile.get(key) for key in ("nickname", "avatar")):
             try:
                 async with asyncio.timeout(5):
                     if self.platform == "bili":
