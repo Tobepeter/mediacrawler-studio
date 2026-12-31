@@ -1,20 +1,19 @@
 """抖音拟人搜索：在搜索框里打字、回车，结果出来后慢慢往下滑，滑到底页面自己加载下一页；
 数据从页面自己发出的搜索接口响应里读，不额外发请求。每次回车、每次滑出新的一页各算一个访问动作，
-照常经 desktop.pacing 排队；页面上弹出验证就停，窗口留在验证页"""
+照常经 desktop.pacing 排队；页面上弹出验证就停，窗口留在验证页。鼠标、滚动和验证检查用 desktop.browse 的那一套"""
 import asyncio
 import json
 import random
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
+from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+from desktop.browse.hand import CannotClick
 from desktop.pacing import acting, reporter, start_cooldown, visit
 from desktop.paging import CreatorError, decode_cursor, encode_cursor
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
-SEARCH_URL = 'https://www.douyin.com/search/{}?type=general'
-FIRST_WAIT, SCROLL_SECONDS = 20, 75
-VERIFYING = '''() => [...document.querySelectorAll('#captcha_container, .captcha_verify_container')]
-  .some(el => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0)'''
-AT_BOTTOM = '() => innerHeight + scrollY >= document.scrollingElement.scrollHeight - 40'
+FIRST_WAIT, SCROLL_SECONDS, BOX_WAIT = 20, 75, 5000
 
 
 def parse_body(text):
@@ -105,67 +104,58 @@ async def pause(low, high):
     await asyncio.sleep(random.uniform(low, high))
 
 
-async def wander(page):
-    """鼠标挪到结果区里一个随机位置，分几步走过去"""
-    size = page.viewport_size or await page.evaluate('() => ({width: innerWidth, height: innerHeight})')
-    await page.mouse.move(size['width'] * random.uniform(0.35, 0.75), size['height'] * random.uniform(0.35, 0.7), steps=random.randint(8, 20))
-
-
-async def type_query(page, query):
-    """点搜索框、全选、一个字一个字打进去、回车；找不到搜索框就直接打开搜索页"""
-    box = page.locator('[data-e2e="searchbar-input"]').first
+async def type_query(browser, query):
+    """点搜索框、清掉旧词、一个字一个字打进去、回车；找不到搜索框就报页面不对，不跳网址"""
+    # 页面里可能留着看不见的旧搜索框
+    box = browser.page.locator('[data-e2e="searchbar-input"]').filter(visible=True).first
     try:
-        await box.wait_for(state='visible', timeout=5000)
-        await box.click(delay=random.randint(40, 120))
-        await pause(0.3, 0.9)
-        await page.keyboard.press('Meta+A')
-        await page.keyboard.press('Backspace')
-        for char in query:
-            await page.keyboard.type(char, delay=random.randint(70, 180))
-            if char == ' ' or random.random() < 0.1:
-                await pause(0.2, 0.7)
-        await pause(0.4, 1.2)
-        await page.keyboard.press('Enter')
-        return 'typed'
-    except Exception:
-        await page.goto(SEARCH_URL.format(quote(query)), wait_until='domcontentloaded', timeout=20000)
-        return 'opened'
+        await box.wait_for(state='visible', timeout=BOX_WAIT)
+        await browser.hand.click(box)
+    except (CannotClick, PlaywrightTimeout):
+        await browser.missing('搜索框')
+    keyboard = browser.page.keyboard
+    await pause(0.3, 0.9)
+    if await box.input_value():
+        await keyboard.press('Meta+A')
+        await keyboard.press('Backspace')
+    for char in query:
+        await keyboard.type(char, delay=random.randint(70, 180))
+        if char == ' ' or random.random() < 0.1:
+            await pause(0.2, 0.7)
+    await pause(0.4, 1.2)
+    await keyboard.press('Enter')
 
 
-async def scroll_for_more(page, responses, seconds=None):
-    """像看列表一样往下滑：一次滑几百像素，停一停，偶尔停久一点或往回滑一点；页面加载出新的一页就停"""
-    await wander(page)
+async def scroll_for_more(browser, responses, seconds=None):
+    """像看列表一样往下滑，停一停，偶尔停久一点或往回滑一点；页面加载出新的一页就停"""
+    hand, site = browser.hand, browser.site
+    await hand.rest()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + (seconds or SCROLL_SECONDS)
     while loop.time() < deadline:
         roll = random.random()
-        if roll < 0.08:
-            await page.mouse.wheel(0, -random.randint(120, 300))
-        else:
-            for _ in range(random.randint(2, 5)):
-                await page.mouse.wheel(0, random.randint(60, 140))
-                await asyncio.sleep(random.uniform(0.03, 0.09))
+        await hand.flick(-random.randint(120, 300) if roll < 0.08 else random.randint(260, 640))
         found = await responses.next(random.uniform(0.6, 1.6) if roll < 0.8 else random.uniform(2.5, 5))
         if found:
             return found
-        if await page.evaluate(AT_BOTTOM):
+        if await site.at_bottom():
             # 到底了还没加载：再等一会儿，页面可能还在请求
             found = await responses.next(6)
-            if found or await page.evaluate(AT_BOTTOM):
+            if found or await site.at_bottom():
                 return found
     return None
 
 
 async def check_page(runner, response):
     """页面上弹出验证、或接口说要验证：进冷却、报验证，窗口留在验证页给人处理"""
-    blocked = await runner.page.evaluate(VERIFYING)
-    if not blocked and response is not None:
-        blocked = (response.get('search_nil_info') or {}).get('search_nil_type') == 'verify_check'
-    if blocked:
+    await runner.browser.check()
+    if response is None:
+        return
+    if (response.get('search_nil_info') or {}).get('search_nil_type') == 'verify_check':
         seconds = start_cooldown('dy')
-        runner.emit('log', level='warn', event='browse-verification', detail={'url': runner.page.url})
+        runner.emit('log', level='warn', event='browse-verification', detail={'url': runner.page.url.split('?')[0]})
         raise CreatorError('SEARCH_VERIFICATION_REQUIRED', f'抖音要求验证，访问暂停约 {-(-seconds // 60)} 分钟', retry_after=seconds)
-    if response is not None and response.get('status_code') == 8:
+    if response.get('status_code') == 8:
         raise CreatorError('AUTH_REQUIRED', '登录已失效，请重新扫码')
 
 
@@ -177,6 +167,7 @@ async def human_search(runner, query, cursor, save):
         raise CreatorError('INVALID_CURSOR', '这个游标不是拟人浏览给的，请从第一页重新开始')
     query = state.get('q') or query
     seen = int(state.get('n') or 0)
+    browser = runner.browser
     store, report, wait = runner.store, reporter(runner.emit), runner.request.get('waitLimit')
     requested = runner.request.get('max_pages')
     pages = requested if isinstance(requested, int) and requested > 0 else 1
@@ -193,12 +184,14 @@ async def human_search(runner, query, cursor, save):
             with acting():
                 if index == 0 and not continuing:
                     async with visit('dy', 'search', report, wait):
-                        how = await type_query(runner.page, query)
+                        await type_query(browser, query)
                         response = await responses.next(FIRST_WAIT)
-                    runner.emit('log', level='info', event='browse-search', detail={'how': how})
+                    if response is None:
+                        # 可能是弹了验证，也可能页面没反应，都不能当成没有结果
+                        await browser.missing('搜索结果')
                 else:
                     async with visit('dy', 'search_page', report, wait):
-                        response = await scroll_for_more(runner.page, responses)
+                        response = await scroll_for_more(browser, responses)
                 await check_page(runner, response)
                 if response is None:
                     # 滑到底也没有新的一页：到头了，或者页面没反应

@@ -29,8 +29,7 @@ class FakePage:
 
     def __init__(self, pages, captcha=False, url='https://www.douyin.com/jingxuan'):
         self.pages, self.captcha, self.url = list(pages), captcha, url
-        self.handlers, self.typed, self.wheels, self.gotos = [], [], 0, []
-        self.viewport_size = {'width': 1280, 'height': 800}
+        self.handlers, self.typed, self.wheels, self.clicks = [], [], 0, 0
         page = self
 
         class Keyboard:
@@ -42,11 +41,14 @@ class FakePage:
             async def type(self, char, delay=0):
                 page.typed.append(char)
 
-        class Mouse:
-            async def move(self, *args, **kwargs):
+        class Hand:
+            async def rest(self):
                 pass
 
-            async def wheel(self, dx, dy):
+            async def click(self, target):
+                page.clicks += 1
+
+            async def flick(self, distance):
                 page.wheels += 1
                 if page.wheels % 6 == 0:
                     page.emit('/aweme/v1/web/general/search/single/')
@@ -59,10 +61,13 @@ class FakePage:
             async def wait_for(self, **kwargs):
                 pass
 
-            async def click(self, **kwargs):
-                pass
+            def filter(self, **kwargs):
+                return self
 
-        self.keyboard, self.mouse, self.box = Keyboard(), Mouse(), Box()
+            async def input_value(self):
+                return ''.join(page.typed)
+
+        self.keyboard, self.hand, self.box = Keyboard(), Hand(), Box()
 
     def emit(self, path):
         if self.pages:
@@ -79,19 +84,23 @@ class FakePage:
     def remove_listener(self, event, handler):
         self.handlers.remove(handler)
 
-    async def evaluate(self, script):
-        if script == dy_browse.VERIFYING:
-            return self.captcha
+    async def at_bottom(self):
         return False
 
-    async def goto(self, url, **kwargs):
-        self.gotos.append(url)
+    async def check(self):
+        if self.captcha:
+            raise CreatorError('SEARCH_VERIFICATION_REQUIRED', '要求验证', retry_after=1800)
+
+    async def missing(self, name):
+        await self.check()
+        raise CreatorError('PAGE_CHANGED', name)
 
 
 def runner(page, limit=50, max_pages=1):
     events = []
     store = SimpleNamespace(ids=set(), limit=limit)
-    return SimpleNamespace(page=page, store=store, request={'max_pages': max_pages}, events=events,
+    browser = SimpleNamespace(page=page, hand=page.hand, site=page, check=page.check, missing=page.missing)
+    return SimpleNamespace(page=page, browser=browser, store=store, request={'max_pages': max_pages}, events=events,
                            emit=lambda kind, **detail: events.append((kind, detail)))
 
 
@@ -137,7 +146,7 @@ def test_parse_body_reads_plain_and_streamed_json():
 def test_types_query_then_scrolls_for_each_more_page(quick):
     page = FakePage([body([1, 2]), body([3, 4]), body([5], more=True)])
     saved, last = run(runner(page, max_pages=3))
-    assert ''.join(page.typed) == '大理 喜洲' and not page.gotos
+    assert ''.join(page.typed) == '大理 喜洲' and page.clicks == 1
     assert saved == ['1', '2', '3', '4', '5'] and page.wheels >= 12
     assert quick == ['search', 'search_page', 'search_page']  # 回车和每次滑出新的一页各排一次队
     assert last['has_more'] and decode_cursor(last['next_cursor'], 'search') == {'v': 1, 'k': 'search', 'q': '大理 喜洲', 'h': 1, 'n': 3}
@@ -161,6 +170,13 @@ def test_stops_on_visible_captcha_or_verify_response(quick):
     with pytest.raises(CreatorError) as error:
         run(runner(FakePage([body([], nil='verify_check')])))
     assert error.value.code == 'SEARCH_VERIFICATION_REQUIRED'
+
+
+def test_no_results_after_enter_is_an_error_not_the_end(quick, monkeypatch):
+    monkeypatch.setattr(dy_browse, 'FIRST_WAIT', 0.05)
+    with pytest.raises(CreatorError) as error:
+        run(runner(FakePage([])))
+    assert error.value.code == 'PAGE_CHANGED'
 
 
 def test_ends_when_scrolling_brings_nothing_new(quick, monkeypatch):

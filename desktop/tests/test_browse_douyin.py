@@ -16,12 +16,14 @@ from mediacrawler_cli.browser import options
 
 PAGE = '''<!doctype html><meta charset="utf-8"><style>
 body{margin:0;height:100vh;overflow:hidden} .area{height:100vh;overflow-y:auto;margin-left:160px} button{display:block} .line{display:inline-block;width:90px;height:14px} nav{position:fixed;left:0;top:0;width:160px;height:100vh} .card{min-height:220px;border:1px solid #ddd}
-#captcha_container{position:fixed;inset:0;background:#fff}</style><nav></nav><div class="area"><div id="list"></div></div><script>
+#captcha_container{position:fixed;inset:0;background:#fff}</style><nav></nav><input data-e2e="searchbar-input" style="display:none"><input data-e2e="searchbar-input" value="旧词" style="position:fixed;top:8px;left:400px;width:300px;height:32px"><div class="area"><div id="list"></div></div><script>
 const area = document.querySelector('.area'), list = document.querySelector('#list')
 const get = (path, query, method) => fetch('/aweme/' + path + '/?' + new URLSearchParams(query), {method}).then(r => r.json())
 const card = (html) => { const e = document.createElement('div'); e.className = 'card'; e.innerHTML = html; list.append(e); return e }
 const [, kind, id] = location.pathname.split('/')
 let next = 0, more = 1, busy = false
+window.moves = 0; addEventListener('mousemove', () => window.moves++)
+document.querySelectorAll('input')[1].addEventListener('keydown', event => event.key === 'Enter' && get('v1/web/general/search/single', {keyword: event.target.value}))
 async function load() {
   if (busy || !more) return
   busy = true
@@ -73,6 +75,9 @@ class Douyin:
 
     def answer(self, path, query):
         cursor = int(query.get('cursor') or query.get('max_cursor') or 0)
+        if path.endswith('/search/single'):
+            self.searched = query['keyword']
+            return {'data': [{'type': 1, 'aweme_info': {'aweme_id': '1'}}], 'has_more': 1, 'status_code': 0}
         if path.endswith('/comment/list'):
             rows = [{'cid': str(100 + i), 'text': f'评论{i}', 'replies': 5 if i == 12 else 0,
                      'reply_comment_total': {12: 5, 3: 1}.get(i, 0), 'reply_comment': [{'cid': '800'}] if i == 3 else None} for i in range(cursor, min(cursor + 5, 23))]
@@ -258,6 +263,24 @@ async def test_new_connection_puts_the_mouse_where_it_was_left(world):
     third = world.visit()
     await third.hand.move(*third.hand.at)
     assert await world.page.evaluate("document.querySelector('nav').matches(':hover')") is False
+
+
+async def test_search_moves_to_the_box_and_replaces_the_old_word(world, monkeypatch):
+    from desktop import dy_browse
+    monkeypatch.setattr(dy_browse, 'pause', douyin.pause)
+    browser = world.visit()
+    await browser.get_home_feed()
+    before = await world.page.evaluate('moves')
+    with dy_browse.Responses(world.page) as responses:
+        await dy_browse.type_query(browser, '大理 a')
+        page = await responses.next(5)
+    assert page['data'] and world.fake.searched == '大理 a'
+    assert await world.page.evaluate('moves') - before > 10  # 一路移过去，不是直接跳到搜索框
+    await world.page.evaluate("document.querySelectorAll('input').forEach(input => input.remove())")
+    monkeypatch.setattr(dy_browse, 'BOX_WAIT', 200)
+    with pytest.raises(CreatorError) as error:
+        await dy_browse.type_query(browser, '大理')
+    assert error.value.code == 'PAGE_CHANGED'
 
 
 async def test_glance_is_optional(world, monkeypatch):
