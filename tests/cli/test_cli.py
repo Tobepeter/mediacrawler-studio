@@ -152,6 +152,73 @@ def test_working_time_winds_down_before_the_hard_stop(tmp_path, monkeypatch, cap
     assert sent == 1 if stop_at else began + 89 < sent < began + 95
 
 
+STOPPABLE = '''
+import asyncio, sys
+from mediacrawler_cli import worker
+from desktop import pacing
+
+async def execute(request, emit):
+    worker.listen_for_stop()
+    pacing.configure_cli(reset_usage=True)
+    report = pacing.reporter(emit)
+
+    async def one():
+        emit('state', message='访问中')
+        await asyncio.sleep({busy})
+        emit('item', item={{'id': 'a'}})
+        emit('page', next_cursor='next', has_more=True)
+        return {{}}
+    call = pacing.paced(one, 'dy', pacing.Route('search'), report)
+    await call()
+    await call()
+    return []
+worker.execute = execute
+worker.main(sys.argv[1])
+'''
+
+
+@pytest.mark.parametrize('sig,busy,after,twice,kept', [
+    ('SIGINT', 1.0, '访问中', False, True),     # 正在访问：做完这一步，结果和位置都在
+    ('SIGTERM', 0.1, '放慢节奏', False, True),  # 正在排队：马上停
+    ('SIGINT', 30, '访问中', True, False),      # 再按一次：不等了
+])
+def test_interrupt_finishes_the_current_step(tmp_path, sig, busy, after, twice, kept):
+    """真的 supervisor 和 worker 两层进程，只把访问平台那一步换成假的"""
+    import signal
+    import time
+    source = tmp_path / 'worker.py'
+    source.write_text(STOPPABLE.format(busy=busy))
+    code = f'''
+import subprocess, sys
+import mediacrawler_cli.runtime as runtime
+from mediacrawler_cli import __main__ as cli
+original = subprocess.Popen
+runtime.subprocess.Popen = lambda command, **kwargs: original([sys.executable, {str(source)!r}, command[-1]], **kwargs)
+runtime.chrome.enabled = lambda request: False
+cli.app(['search', '--platform', 'dy', '--query', 'x', '--data-dir', {str(tmp_path / 'data')!r}])
+'''
+    root = Path(__file__).resolve().parents[2]
+    process = subprocess.Popen([sys.executable, '-c', code], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               env={**os.environ, 'PYTHONPATH': str(root)})
+    seen = []
+    for line in process.stderr:
+        seen.append(line)
+        if after in line:
+            break
+    began = time.monotonic()
+    process.send_signal(getattr(signal, sig))
+    if twice:
+        time.sleep(0.5)
+        process.send_signal(getattr(signal, sig))
+    output, errors = process.communicate(timeout=25)
+    assert process.returncode == 130, ''.join(seen) + errors
+    assert time.monotonic() - began < 8
+    rows = [json.loads(line) for line in output.splitlines()]
+    assert ([row.get('id') for row in rows] == ['a', None]) == kept
+    assert (rows[-1]['next_cursor'] == 'next') == kept
+    assert json.loads(errors.splitlines()[-1])['code'] == 'CANCELLED'
+
+
 def test_worker_reports_that_time_ran_out():
     from desktop import pacing
     from desktop.paging import CreatorError

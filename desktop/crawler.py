@@ -5,7 +5,7 @@ from playwright.async_api import Error as PlaywrightError
 from urllib.parse import urlparse
 from time import perf_counter, time
 from desktop.login_flow import open_login, SESSION_COOKIES
-from desktop.pacing import PLATFORMS, SETUP_IN_COOLDOWN, configure_cli, log_only, pace_client, recheck, reporter, throttle_detail, wait_turn
+from desktop.pacing import ENDED_CODES, PLATFORMS, SETUP_IN_COOLDOWN, configure_cli, log_only, pace_client, recheck, reporter, throttle_detail, wait_turn
 from desktop.paging import PAGED_SEARCH_PLATFORMS, CreatorError
 import config
 from desktop.links import resolve_link
@@ -50,6 +50,10 @@ class DesktopCrawler:
         source_keyword_var.set(request["query"])
         request_keyword_var.set(request["query"])
 
+    def guarded(self):
+        """冷却期间要不要拦；登录、查状态、退出、诊断不拦，免得冷却期间登不上"""
+        return self.platform in PLATFORMS and self.request.get('action') not in SETUP_IN_COOLDOWN and not self.request.get('no_throttle')
+
     async def setup(self):
         self.crawler, create, attr = create_native(self.platform, self.store)
         cdp = await self.page.context.new_cdp_session(self.page)
@@ -64,9 +68,8 @@ class DesktopCrawler:
         reusable = (self.request.get('reusePage') and current.scheme == 'https'
                     and (current.hostname or '').removeprefix('www.') == (destination.hostname or '').removeprefix('www.'))
         if not reusable:
-            if self.platform in PLATFORMS and self.request.get('action') not in SETUP_IN_COOLDOWN and not self.request.get('no_throttle'):
-                # 打开平台首页也是一次访问：先查冷却，再和其他请求一起排队、记一个动作；
-                # 登录、查状态、退出、诊断不拦，免得冷却期间登不上
+            if self.guarded():
+                # 打开平台首页也是一次访问：先查冷却，再和其他请求一起排队、记一个动作
                 recheck(self.platform)
                 await wait_turn(self.platform, reporter(self.emit))
             await self.page.goto(self.crawler.index_url, wait_until="domcontentloaded", timeout=15000)
@@ -198,6 +201,9 @@ class DesktopCrawler:
             self.emit("feature-check", items=await run_checks(self))
             self.emit("done", message="体检完成")
             return
+        if self.guarded():
+            # 沿用已打开的页面时不经过上面的首页排队；查登录也是请求，冷却中先拦下
+            recheck(self.platform)
         if self.request["action"] == "creator-search":
             from desktop.creators import search_creators
             if not await self.session_confirmed():
@@ -236,7 +242,8 @@ class DesktopCrawler:
                     self.store.comment_state(item, 'completed')
                 except Exception as error:
                     # 被节流拒绝时后面的条目也一样会被拒，停下并告诉用户要等多久
-                    throttled = throttle_detail(error) and str(error)
+                    ended = isinstance(error, CreatorError) and error.code in ENDED_CODES
+                    throttled = (ended or throttle_detail(error)) and str(error)
                     failed = True
                     self.store.comment_state(item, 'cancelled' if throttled else 'error')
             if throttled:

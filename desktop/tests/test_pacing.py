@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
@@ -6,6 +7,9 @@ from desktop.paging import CreatorError
 from desktop.pacing import (
     OTHER, PLATFORMS, Group, Platform, Route, current_visit, first_search_page, pace_client, read_state, reserve, start_cooldown, state_path, visit, wait_turn,
 )
+
+# waits 会把 asyncio.sleep 换掉，要真等的测试用这个
+REAL_SLEEP = asyncio.sleep
 
 GROUPS = {
     'one': Group(gap=(10, 10)),
@@ -612,3 +616,70 @@ def test_recheck_waits_for_the_state_lock(waits, monkeypatch):
     with pytest.raises(CreatorError) as caught:
         pacing.recheck('t')
     assert held and caught.value.code == 'RATE_LIMITED'
+
+
+@pytest.fixture
+def stoppable(waits):
+    pacing.configure_cli(reset_usage=True)
+    yield
+    pacing.configure_cli(reset_usage=True)
+    assert pacing.active == {'count': 0, 'queued': 0}
+
+
+async def test_stop_lets_the_current_request_finish_then_refuses(stoppable):
+    done = []
+
+    async def request():
+        for _ in range(5):
+            await REAL_SLEEP(0.01)
+        done.append(True)
+        return {}
+    call = pacing.paced(request, 't', Route('roomy'))
+
+    async def work():
+        await call()
+        await call()
+    task = asyncio.create_task(work())
+    await REAL_SLEEP(0.02)
+    pacing.request_stop(task)
+    with pytest.raises(CreatorError) as error:
+        await task
+    assert error.value.code == 'CANCELLED' and done == [True] and pacing.cli_policy['stopped']
+
+
+@pytest.mark.parametrize('nested', [False, True])
+async def test_stop_while_queued_ends_at_once_as_a_refusal(stoppable, monkeypatch, nested):
+    monkeypatch.setattr('desktop.pacing.asyncio.sleep', lambda seconds: REAL_SLEEP(30))
+    monkeypatch.setattr(pacing, 'take_turn', lambda *args, **kwargs: 30)
+    original = AsyncMock(return_value={})
+
+    async def work():
+        if not nested:
+            return await pacing.paced(original, 't', Route('roomy'))()
+        with pacing.acting():
+            async with pacing.visit('t', 'open'):
+                raise AssertionError('不该开始')
+    task = asyncio.create_task(work())
+    await REAL_SLEEP(0.02)
+    pacing.request_stop(task)
+    with pytest.raises(CreatorError) as error:
+        await asyncio.wait_for(task, 1)
+    assert error.value.code == 'CANCELLED' and original.await_count == 0
+
+
+async def test_stop_gives_up_on_a_stuck_action_and_ordinary_cancel_is_untouched(stoppable, monkeypatch):
+    async def stuck():
+        with pacing.acting():
+            await REAL_SLEEP(30)
+    task = asyncio.create_task(stuck())
+    await REAL_SLEEP(0.01)
+    pacing.request_stop(task, grace=0.05)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    pacing.configure_cli(reset_usage=True)
+    monkeypatch.setattr('desktop.pacing.asyncio.sleep', lambda seconds: REAL_SLEEP(30))
+    task = asyncio.create_task(pacing.queue_sleep(30))
+    await REAL_SLEEP(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

@@ -8,15 +8,20 @@ from pathlib import Path
 from mediacrawler_cli.state import atomic_json
 
 
-async def execute(request, emit):
+def listen_for_stop():
+    """SIGINT：做完手上这一步再停；SIGTERM：马上停"""
     import signal
+    from desktop.pacing import request_stop
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig, handler in ((signal.SIGTERM, task.cancel), (signal.SIGINT, lambda: request_stop(task))):
         try:
-            loop.add_signal_handler(sig, task.cancel)
+            loop.add_signal_handler(sig, handler)
         except (NotImplementedError, RuntimeError):
             pass
 
+
+async def execute(request, emit):
+    listen_for_stop()
     run_dir = Path(request['run_dir'])
     # 节流策略和动作预算在最前面配好：transcribe/ocr --input 走下载快路径，不经过 crawler.setup
     from desktop.pacing import configure_cli
@@ -207,6 +212,8 @@ def report_usage(emit):
     from desktop.pacing import cli_policy, usage
     if cli_policy['expired']:
         emit('deadline')
+    if cli_policy['stopped']:
+        emit('stopped')
     emit('usage', **usage())
 
 
@@ -239,14 +246,14 @@ def main(path):
             items = asyncio.run(execute(request, emit))
         report_usage(emit)
         emit('complete', items=items)
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         if os.environ.get('MEDIACRAWLER_TRACE_ERRORS'):
             # 调试用：完整堆栈写到 stderr，可能带链接参数，不要贴到公开地方
             import traceback
             traceback.print_exc()
         report_usage(emit)
         from desktop.paging import CreatorError
-        code = error.code if isinstance(error, CreatorError) else str(error)
+        code = error.code if isinstance(error, CreatorError) else 'CANCELLED' if isinstance(error, asyncio.CancelledError) else str(error)
         if not code.isupper() or len(code) > 60:
             code = 'PLATFORM_ERROR'
         # 只透传自己写的说明；第三方异常的文案里可能带签名链接和令牌

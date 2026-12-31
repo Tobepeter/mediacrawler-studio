@@ -54,6 +54,7 @@ mediacrawler ocr --check                    # 图片转文字
 - `--max-wait` 是愿意排队多少秒，包括等 10 分钟额度恢复，要小于 `--timeout`。默认 3 秒，基本等于不等
 - 一个平台一次只做一件事：返回 `PROFILE_BUSY` 说明有别的命令在用，信息里有它在做什么、跑了多久，先等它做完，不要同时再开一条。愿意等就加 `--lock-timeout 秒数`
 - `TASK_TIMEOUT` 是到了最长工作时长（多数命令 900 秒），已拿到的结果照常输出，要跑更久就调大 `--timeout`
+- 要提前停就发 Ctrl+C 或 SIGTERM，它会做完手上这一步，交出已有结果和 `next_cursor` 再退出，最多 15 秒；不要直接 SIGKILL
 - 开始前排不上返回 `RATE_WAIT_EXCEEDED`，开始后排不上返回 `RATE_LIMITED`，都带 `retry_after`。不想等就换平台，晚点再来
 - 分页结果 `has_more: false` 才是到底了；`null` 表示这次失败，要看错误码，不能当成没有更多
 

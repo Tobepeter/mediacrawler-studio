@@ -18,7 +18,7 @@ import math
 import os
 import random
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean
@@ -399,7 +399,7 @@ def record_bypass(platform, group_name, now=None):
 
 
 # 命令行按次设置，桌面端不用：只限制开始前的排队，开始后的翻页间隔是任务自身节奏
-cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None, 'expired': False}
+cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None, 'expired': False, 'stopping': False, 'stopped': False}
 
 
 def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False, deadline=None):
@@ -407,13 +407,59 @@ def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False
     deadline 是截止时刻（Unix 秒），过了就不再放行，排队等到它之后的也不放行"""
     cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget, deadline=deadline, expired=False)
     if reset_usage:
-        cli_policy['used'] = {}
+        cli_policy.update(used={}, stopping=False, stopped=False)
 
 
 def past_deadline(message):
     """到截止时间被拦下；上层可能只当成某条没取到，所以另外记一笔，结束时能说清是时间到了"""
     cli_policy['expired'] = True
     return CreatorError('DEADLINE_REACHED', message)
+
+
+# 要求停下后，手上这一步最多再给这么久
+STOP_GRACE_SECONDS = 12
+# 正在进行的访问动作数，一次请求、一次“回车到结果读完”都算一个；queued 是其中还在排队、没真正开始的
+active = {'count': 0, 'queued': 0}
+
+
+@contextmanager
+def acting():
+    """包住一个不该半路打断的动作：要求停下时等它做完，不留下发了请求却没读结果的半截"""
+    active['count'] += 1
+    try:
+        yield
+    finally:
+        active['count'] -= 1
+
+
+def request_stop(task, grace=STOP_GRACE_SECONDS):
+    """要求停下：不再放行新的访问；手上有动作就等它做完，在排队或没在访问就马上停"""
+    cli_policy['stopping'] = True
+    if active['count'] and not active['queued']:
+        asyncio.get_running_loop().call_later(grace, task.cancel)
+    else:
+        task.cancel()
+
+
+def stopped():
+    cli_policy['stopped'] = True
+    return CreatorError('CANCELLED', '已按要求停下，不再发起新的访问')
+
+
+async def queue_sleep(seconds):
+    """排队等待；等的途中被要求停下时当成一次拒绝，上层照常交出已有结果和续页位置"""
+    active['queued'] += 1
+    try:
+        await asyncio.sleep(seconds)
+    except asyncio.CancelledError:
+        if not cli_policy.get('stopping'):
+            raise
+        asyncio.current_task().uncancel()
+        raise stopped() from None
+    finally:
+        active['queued'] -= 1
+    if cli_policy.get('stopping'):
+        raise stopped()
 
 
 def usage():
@@ -431,6 +477,8 @@ def count_action(group_name):
 
 def take_turn(platform, group_name, limit=None, background=False, opening=False):
     """所有请求拿号的唯一入口，返回需要等待的秒数；放行一次就记一个访问动作，超出预算或截止时间不放行"""
+    if cli_policy.get('stopping'):
+        raise stopped()
     if cli_policy['budget'] is not None and sum(cli_policy['used'].values()) >= cli_policy['budget']:
         raise CreatorError('BUDGET_EXHAUSTED', '这次分到的访问动作已用完')
     deadline = cli_policy.get('deadline')
@@ -471,6 +519,8 @@ def start_cooldown(platform, now=None):
     return seconds
 
 
+# 时间到、预算用完、被要求停下：不是故障，后面的也不用再试
+ENDED_CODES = ('CANCELLED', 'DEADLINE_REACHED', 'BUDGET_EXHAUSTED')
 THROTTLE_CODES = ('FEED_BUSY', 'RATE_LIMITED', 'RATE_WAIT_EXCEEDED', 'RATE_COOLDOWN', 'SEARCH_VERIFICATION_REQUIRED')
 
 
@@ -529,12 +579,13 @@ async def visit(platform, group, report=None, limit=None, background=False, requ
         report('platform-request', key=platform, group=group, method=label, waited=round(wait, 1), outcome='ok')
         if wait >= 1:
             report('pacing-wait', key=platform, group=group, seconds=round(wait, 1))
-    await asyncio.sleep(wait)
+    await queue_sleep(wait)
     if wait and not cli_policy['bypass']:
         recheck(platform)
     token = current_visit.set(Visit(platform, group, requests))
     try:
-        yield
+        with acting():
+            yield
     finally:
         current_visit.reset(token)
 
@@ -584,7 +635,7 @@ def paced(original, platform, route=None, report=None, limit=None, background=Fa
             raise
         if report and wait >= 1:
             report('pacing-wait', key=platform, group=group, seconds=round(wait, 1))
-        await asyncio.sleep(wait)
+        await queue_sleep(wait)
         if wait and not cli_policy['bypass']:
             # 排队期间别的请求可能刚触发验证，还没发出去的就停住
             try:
@@ -596,7 +647,8 @@ def paced(original, platform, route=None, report=None, limit=None, background=Fa
         started = time.monotonic()
         spent = lambda: round((time.monotonic() - started) * 1000)
         try:
-            response = await original(*args, **kwargs)
+            with acting():
+                response = await original(*args, **kwargs)
         except Exception as error:
             if config.cooldown and config.is_blocked and config.is_blocked(error):
                 record('verification', wait, milliseconds=spent())
@@ -670,6 +722,6 @@ async def wait_turn(platform, report=None):
     wait = take_turn(platform, OTHER)
     if report and wait >= 1:
         report('pacing-wait', key=platform, group=OTHER, seconds=round(wait, 1))
-    await asyncio.sleep(wait)
+    await queue_sleep(wait)
     if wait and not cli_policy['bypass']:
         recheck(platform)

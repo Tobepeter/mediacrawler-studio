@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import queue
 import shutil
@@ -30,6 +31,10 @@ ACTIONS = {'login': '登录', 'status': '查登录状态', 'logout': '退出登�
 MODES = {'search': '搜索', 'link': '看作品', 'creator': '看博主作品'}
 # 到总时限前留一点时间：不再开始新动作，让手上这一步做完，剩下的才强制结束
 WIND_DOWN_SECONDS = 15
+# 要求停下后最多等这么久，比 worker 自己的宽限（pacing.STOP_GRACE_SECONDS）略长
+STOP_SECONDS = 15
+# 排队等这么久以上才说一声，正常的翻页间隔不刷屏
+QUIET_WAIT_SECONDS = 5
 
 
 def running(data_dir, platform, profile):
@@ -124,6 +129,19 @@ def run(request):
     run_created = False
     session_file = None
     process = None
+    stop_by = None
+    stopped = False
+    previous = {}
+
+    def ask_to_stop(*_):
+        """第一次 Ctrl+C（或 SIGTERM）：请 worker 做完手上这一步再停；再来一次就马上停"""
+        nonlocal stop_by
+        if stop_by is not None or process is None or process.poll() is not None:
+            raise KeyboardInterrupt
+        stop_by = time.monotonic() + STOP_SECONDS
+        # 信号处理里不能用 print，正好打断另一次 print 会报错
+        os.write(2, f'正在停下，等手上这一步做完，最多 {STOP_SECONDS} 秒；再按一次马上停\n'.encode())
+        process.send_signal(signal.SIGINT)
     records = []
     # 没等到分页信息就失败时是“不知道”，不能说成已到末尾
     page = {'next_cursor': None, 'has_more': None}
@@ -176,6 +194,8 @@ def run(request):
         atomic_json(request_path, request)
         command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-m', 'mediacrawler_cli']
         process = subprocess.Popen(command + ['_worker', str(request_path)], stdout=subprocess.PIPE, text=True, start_new_session=True)
+        if threading.current_thread() is threading.main_thread() and sys.platform != 'win32':
+            previous = {sig: signal.signal(sig, ask_to_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         parent = psutil.Process(process.pid)
         events = queue.Queue()
         def read():
@@ -194,6 +214,8 @@ def run(request):
             if now - last_tick > 20:  # 系统休眠恢复，给事件循环一次重新写心跳的机会
                 grace = now + 60
             last_tick = now
+            if stop_by is not None and now > stop_by:
+                raise CLIError('CANCELLED', run_id)
             if now > deadline:
                 raise CLIError('TASK_TIMEOUT', run_id)
             try:
@@ -230,6 +252,12 @@ def run(request):
                     page.update(next_cursor=event.get('next_cursor'), has_more=event.get('has_more') is True)
                 elif event['type'] == 'deadline':
                     expired = winding_down
+                elif event['type'] == 'stopped':
+                    stopped = True
+                elif event['type'] == 'log' and event.get('event') == 'pacing-wait':
+                    seconds = event['detail']['seconds']
+                    if seconds >= QUIET_WAIT_SECONDS:
+                        print(f'放慢节奏，{math.ceil(seconds)} 秒后继续', file=sys.stderr)
                 elif event['type'] == 'usage':
                     usage = {key: value for key, value in event.items() if key != 'type'}
                 elif event['type'] == 'creator':
@@ -242,12 +270,18 @@ def run(request):
                 elif event['type'] == 'state':
                     print(event.get('message', ''), file=sys.stderr)
                 elif event['type'] == 'failure':
-                    if event['code'] == 'DEADLINE_REACHED' and winding_down:
-                        raise CLIError('TASK_TIMEOUT', run_id)
+                    # 停下或到时间后，上层可能把拒绝包成别的错；但验证、冷却、掉登录要照实说
+                    if event['code'] not in ('SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED', 'RATE_COOLDOWN', 'AUTH_REQUIRED'):
+                        if stopped:
+                            raise CLIError('CANCELLED', run_id)
+                        if expired or (event['code'] == 'DEADLINE_REACHED' and winding_down):
+                            raise CLIError('TASK_TIMEOUT', run_id)
                     raise CLIError(event['code'], run_id, event.get('candidates'), event.get('retry_after'), event.get('message'))
             except queue.Empty:
                 if process.poll() is not None and not reader.is_alive():
                     break
+        if stopped or (stop_by is not None and not complete):
+            raise CLIError('CANCELLED', run_id)
         if expired:
             raise CLIError('TASK_TIMEOUT', run_id)
         if warnings:
@@ -269,6 +303,8 @@ def run(request):
     except Exception:
         error = CLIError('RUNTIME_ERROR', run_id)
     finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         # 收尾要停浏览器、落盘结果，最多十来秒；这期间再按 Ctrl+C 不打断，否则结果和锁都留不下
         interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN) if threading.current_thread() is threading.main_thread() else None
         try:

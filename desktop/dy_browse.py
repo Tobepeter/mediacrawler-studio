@@ -6,7 +6,7 @@ import json
 import random
 from urllib.parse import quote, unquote, urlparse
 
-from desktop.pacing import reporter, start_cooldown, visit
+from desktop.pacing import acting, reporter, start_cooldown, visit
 from desktop.paging import CreatorError, decode_cursor, encode_cursor
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
@@ -56,9 +56,13 @@ def is_search(url):
     return urlparse(url).path in SEARCH_PATHS
 
 
+# 从首页、精选、推荐里搜，结果页地址的前半段各不相同
+SEARCH_PLACES = ('', '/jingxuan', '/root')
+
+
 def on_results(url, query):
     parsed = urlparse(url)
-    return parsed.hostname in ('www.douyin.com', 'douyin.com') and unquote(parsed.path) == f'/search/{query}'
+    return parsed.hostname in ('www.douyin.com', 'douyin.com') and unquote(parsed.path) in tuple(f'{place}/search/{query}' for place in SEARCH_PLACES)
 
 
 class Responses:
@@ -185,34 +189,37 @@ async def human_search(runner, query, cursor, save):
         if state and not continuing:
             runner.emit('log', level='info', event='browse-restart', detail={'reason': 'page-moved'})
         for index in range(pages):
-            if index == 0 and not continuing:
-                async with visit('dy', 'search', report, wait):
-                    how = await type_query(runner.page, query)
-                    response = await responses.next(FIRST_WAIT)
-                runner.emit('log', level='info', event='browse-search', detail={'how': how})
-            else:
-                async with visit('dy', 'search_page', report, wait):
-                    response = await scroll_for_more(runner.page, responses)
-            await check_page(runner, response)
-            if response is None:
-                # 滑到底也没有新的一页：到头了，或者页面没反应
-                publish(False)
-                return
-            # 流式结果可能分几次到，稍等把同一页的剩余部分收齐
-            await asyncio.sleep(1.5)
-            for extra in responses.drain():
-                response['data'] += extra.get('data') or []
-                response.update({k: extra[k] for k in ('has_more', 'cursor', 'search_nil_info') if k in extra})
-            await check_page(runner, response)
-            seen += 1
-            for row in response.get('data') or []:
-                if len(store.ids) >= store.limit:
-                    break
-                await save(row)
-            more = response.get('has_more') not in (False, 0)
-            if not more or len(store.ids) >= store.limit:
-                publish(more)
-                return
+            # 从回车或开始滑，到这一页读完存好，算一个动作，中途要求停下也先做完
+            with acting():
+                if index == 0 and not continuing:
+                    async with visit('dy', 'search', report, wait):
+                        how = await type_query(runner.page, query)
+                        response = await responses.next(FIRST_WAIT)
+                    runner.emit('log', level='info', event='browse-search', detail={'how': how})
+                else:
+                    async with visit('dy', 'search_page', report, wait):
+                        response = await scroll_for_more(runner.page, responses)
+                await check_page(runner, response)
+                if response is None:
+                    # 滑到底也没有新的一页：到头了，或者页面没反应
+                    publish(False)
+                    return
+                # 流式结果可能分几次到，稍等把同一页的剩余部分收齐
+                await asyncio.sleep(1.5)
+                for extra in responses.drain():
+                    response['data'] += extra.get('data') or []
+                    response.update({k: extra[k] for k in ('has_more', 'cursor', 'search_nil_info') if k in extra})
+                await check_page(runner, response)
+                seen += 1
+                for row in response.get('data') or []:
+                    if len(store.ids) >= store.limit:
+                        break
+                    await save(row)
+                more = response.get('has_more') not in (False, 0)
+                if not more or len(store.ids) >= store.limit:
+                    publish(more)
+                    return
+            # 每页都记下位置：后面被拦下或停下时，从这里接着滑，不用重新搜
+            publish(True)
             if index + 1 < pages:
                 await pause(2, 6)
-        publish(True)

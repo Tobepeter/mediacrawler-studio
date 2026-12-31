@@ -179,3 +179,23 @@ async def test_silent_connect_only_checks_existing_session(platform, connected):
     await task.run()
     task.authenticate.assert_not_awaited()
     assert events == (['account', 'done'] if connected else ['login-required', 'done'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action,mode,blocked', [('collect', 'search', True), ('creator-search', 'search', True), ('connect', 'search', False)])
+async def test_cooldown_blocks_login_check_on_a_reused_page(tmp_path, monkeypatch, action, mode, blocked):
+    from desktop.pacing import start_cooldown
+    from desktop.paging import CreatorError
+    monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path))
+    start_cooldown('bili')
+    task = runner([], AsyncMock())
+    task.request.update(action=action, mode=mode, reusePage=True)
+    task.setup, task.check_login = AsyncMock(), AsyncMock(return_value=True)
+    if blocked:
+        with pytest.raises(CreatorError) as error:
+            await task.run()
+        assert error.value.code == 'RATE_COOLDOWN'
+        task.check_login.assert_not_awaited()
+    else:
+        await task.run()
+        task.check_login.assert_awaited()

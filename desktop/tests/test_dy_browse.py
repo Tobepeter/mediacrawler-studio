@@ -173,3 +173,18 @@ def test_ends_when_scrolling_brings_nothing_new(quick, monkeypatch):
 def test_respects_limit_inside_a_page(quick):
     saved, last = run(runner(FakePage([body([1, 2, 3])]), limit=2))
     assert saved == ['1', '2'] and last['has_more']
+
+
+def test_recognizes_results_opened_from_any_entry():
+    for place in ('', '/jingxuan', '/root'):
+        assert dy_browse.on_results(f'https://www.douyin.com{place}/search/%E5%A4%A7%E7%90%86?type=general', '大理')
+    assert not dy_browse.on_results('https://www.douyin.com/user/search/%E5%A4%A7%E7%90%86', '大理')
+
+
+def test_keeps_the_cursor_of_finished_pages_when_blocked_later(quick, monkeypatch):
+    page = FakePage([body([1]), body([], nil='verify_check')])
+    task = runner(page, max_pages=2)
+    with pytest.raises(CreatorError):
+        run(task)
+    last = [d for kind, d in task.events if kind == 'page'][-1]
+    assert decode_cursor(last['next_cursor'], 'search')['n'] == 1
