@@ -156,7 +156,7 @@ def test_working_time_winds_down_before_the_hard_stop(tmp_path, monkeypatch, cap
     ({'action': 'feed'}, 'human'), ({'action': 'comments', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'creator'}, 'human'),
     ({'action': 'download', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'search'}, 'api'), ({'action': 'login'}, 'api'),
     ({'action': 'feed', 'browse': 'api'}, 'api'), ({'action': 'collect', 'mode': 'search', 'browse': 'human'}, 'human'),
-    ({'action': 'feed', 'platform': 'bili'}, 'api'), ({'action': 'feed', 'resident': False}, 'api'),
+    ({'action': 'feed', 'platform': 'bili'}, 'human'), ({'action': 'feed', 'resident': False}, 'api'),
 ])
 def test_browse_mode_follows_the_action(values, expected):
     from mediacrawler_cli.runtime import browse_mode
@@ -221,7 +221,7 @@ def test_resting_is_refused_before_opening_the_browser(tmp_path, monkeypatch):
     assert error.value.retry_after == 60
 
 
-@pytest.mark.parametrize('args', [['--platform', 'bili', '--browse', 'human'], ['--browse', 'human', '--headless'], ['--browse', 'x']])
+@pytest.mark.parametrize('args', [['--platform', 'zhihu', '--browse', 'human'], ['--browse', 'human', '--headless'], ['--browse', 'x']])
 def test_browse_option_is_checked(monkeypatch, args):
     monkeypatch.setattr('mediacrawler_cli.__main__.run', lambda request: pytest.fail('不该开始'))
     assert CliRunner().invoke(app, ['feed', *args]).exit_code == 2

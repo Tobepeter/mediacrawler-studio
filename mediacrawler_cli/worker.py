@@ -173,19 +173,25 @@ async def execute(request, emit):
                 crawler.authenticate = ready
                 if request['action'] == 'comments':
                     from desktop.comments import CommentCollector, comment_page
-                    from desktop.paging import CreatorError, decode_cursor, encode_cursor
+                    from desktop.paging import CreatorError, decode_cursor, page_cursor
                     # 只为拿到作品 ID，不把作品当结果输出
                     crawler.store.emit = lambda *args, **kwargs: None
-                    if crawler.browser:
-                        record = await crawler.browser.record(request['query'])
+                    state = decode_cursor(request.get('cursor'), 'comments')
+                    source, parent, cursor = request['query'], request.get('parent'), state.get('c')
+                    on_page = crawler.browser and request['platform'] in ('bili', 'xhs')
+                    if on_page:
+                        record = await crawler.browser.comment_record(source, parent, cursor)
+                    elif crawler.browser:
+                        record = await crawler.browser.record(source)
                     else:
                         await crawler.detail()
                         record = next(iter(crawler.store.items.values()), None)
                     if not record:
                         raise CreatorError('NOT_FOUND', '没有找到这条作品')
-                    state = decode_cursor(request.get('cursor'), 'comments')
-                    page = await comment_page(CommentCollector(request['platform'], crawler.client, crawler.store), record, state.get('c'), request.get('parent'))
-                    emit('page', next_cursor=encode_cursor('comments', c=page['nextCursor']) if page['hasMore'] else None, has_more=page['hasMore'])
+                    page = await comment_page(CommentCollector(request['platform'], crawler.client, crawler.store), record, cursor, parent)
+                    if on_page and page['hasMore']:
+                        await crawler.browser.remember_comments(record, source, parent, page['nextCursor'])
+                    emit('page', next_cursor=page_cursor(crawler, 'comments', c=page['nextCursor']) if page['hasMore'] else None, has_more=page['hasMore'])
                     return page['comments']
                 if request['action'] == 'feed':
                     from desktop.creators import load_feed

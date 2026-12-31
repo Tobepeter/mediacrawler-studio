@@ -24,13 +24,13 @@ app.add_typer(rate, name='rate')
 
 @rate.command('status')
 def rate_status(platform: Optional[str] = typer.Option(None, help='不传时列出所有平台')):
-    """各平台 10 分钟额度的已用和剩余，以及冷却秒数；抖音另有连续逛了多久、今天做了多少动作；只读本地状态，不发请求、不占额度"""
+    """各平台 10 分钟额度的已用和剩余，以及冷却秒数；抖音、B 站与小红书另有连续逛了多久、今天做了多少动作；只读本地状态，不发请求、不占额度"""
     from desktop.browse.stroll import Stroll
     from desktop.pacing import quota
     if platform and platform not in PLATFORMS:
         raise typer.BadParameter('平台：' + ', '.join(PLATFORMS))
     for name in [platform] if platform else PLATFORMS:
-        extra = {'stroll': Stroll(name).status()} if name == 'dy' else {}
+        extra = {'stroll': Stroll(name).status()} if name in ('dy', 'bili', 'xhs') else {}
         typer.echo(json.dumps({**quota(name), **extra}, ensure_ascii=False))
 
 
@@ -145,7 +145,7 @@ ACTION_BUDGET = typer.Option(None, '--action-budget', min=1, help='这次最多�
 STOP_AT = typer.Option(None, '--stop-at', min=0, help='截止时刻（Unix 秒），过了就不再发起新的访问、排队排到它之后也不发，返回 DEADLINE_REACHED；定时任务用来守住静默时段和单轮时长')
 CLOSE = typer.Option(False, '--close', help='做完就关掉浏览器；默认留着给下一条命令接着用，空闲约 10 分钟自动关')
 HEADLESS = typer.Option(False, '--headless', help='用无头浏览器（没有显示器的环境才用）；默认是放在屏幕角落的普通 Chrome 窗口')
-BROWSE = typer.Option('auto', '--browse', help='human 像人一样操作页面，数据从页面自己加载的结果里读，慢一些；api 直接取接口，急用时选；默认 auto：抖音看推荐、作品、评论、博主走页面，其余走接口。实际走法见 stderr 的 run-summary')
+BROWSE = typer.Option('auto', '--browse', help='human 像人一样操作页面，数据从页面自己加载的结果里读，慢一些；api 直接取接口，急用时选；默认 auto：B站、小红书和抖音走页面，抖音搜索除外。实际走法见 stderr 的 run-summary')
 NO_THROTTLE = typer.Option(False, '--no-throttle', help='跳过本地节流直接请求，可能触发平台验证，只在排查时手动使用')
 
 
@@ -178,8 +178,8 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
         raise typer.BadParameter('--replies 要和 --comments 一起用')
     if request['browse'] not in ('auto', 'api', 'human'):
         raise typer.BadParameter('--browse 是 auto、api 或 human')
-    if request['browse'] == 'human' and (platform != 'dy' or request['headless']):
-        raise typer.BadParameter('--browse human 目前只支持抖音，并且要有窗口（不能加 --headless）')
+    if request['browse'] == 'human' and (platform not in ('dy', 'xhs', 'bili') or request['headless']):
+        raise typer.BadParameter('--browse human 支持抖音、小红书和 B 站，并且要有窗口（不能加 --headless）')
     if request['no_throttle']:
         typer.echo('已跳过本地节流，这次请求可能触发平台验证', err=True)
     if request['qr'] not in ('terminal', 'image', 'browser') or request['format'] not in ('json', 'jsonl'):
@@ -301,7 +301,7 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
                    include_source: bool = False,
                    cards: bool = typer.Option(False, '--cards', help='只要列表卡片（标题、作者、链接、封面、点赞），不逐条取详情；小红书和 B站一页省下十几次详情请求，要正文再用 collect --url'),
                    max_pages: Optional[int] = typer.Option(None, '--max-pages', min=1, max=10, help='这次最多翻几页，翻完停在下一页开头，next_cursor 从那里继续'),
-                   browse: str = typer.Option('auto', '--browse', help='auto 和 api 直接取接口；human 像人一样在页面里搜：打字回车、慢慢往下滑，目前只有抖音，而且很容易弹验证'),
+                   browse: str = BROWSE,
                    action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """按关键词分页采集作品，末行 type=page 给出 next_cursor
 

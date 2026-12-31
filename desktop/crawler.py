@@ -28,7 +28,7 @@ LEAVING_PAGE = ('Execution context was destroyed', 'Cannot find context with spe
 class DesktopCrawler:
     def __init__(self, request, page, emit):
         self.request, self.page, self.emit = request, page, emit
-        self.browser = None  # 走页面时的抖音操作，见 desktop/browse
+        self.browser = None  # 平台页面操作，见 desktop/browse
         self.platform = request["platform"]
         self.account = AccountProfile(self.platform)
         self.xhs_details = {}  # 本次任务已取得的笔记详情，媒体补全后释放
@@ -71,6 +71,9 @@ class DesktopCrawler:
         destination = urlparse(self.crawler.index_url)
         reusable = (self.request.get('reusePage') and current.scheme == 'https'
                     and (current.hostname or '').removeprefix('www.') == (destination.hostname or '').removeprefix('www.'))
+        if (self.request.get('reusePage') and self.request.get('browse') == 'human' and self.platform == 'bili'
+                and current.scheme == 'https' and current.hostname == 'space.bilibili.com'):
+            reusable = True
         if not reusable:
             if self.guarded():
                 # 打开平台首页也是一次访问：先查冷却，再和其他请求一起排队、记一个动作
@@ -85,10 +88,9 @@ class DesktopCrawler:
         if "max_wait" in self.request:
             configure_cli(self.request["max_wait"], bool(self.request.get("no_throttle")), self.request.get("action_budget"), deadline=self.request.get("stop_at"))
         pace_client(self.client, self.platform, reporter(self.emit), self.request.get("waitLimit"), bool(self.request.get("background")))
-        if self.request.get('browse') == 'human' and self.platform == 'dy':
-            # 看推荐、作品、评论、博主走页面；在页面里搜另有一套，见 browse/douyin/search.py
-            from desktop.browse.douyin import DouyinBrowser
-            self.browser = DouyinBrowser(self, self.client)
+        if self.request.get('browse') == 'human' and self.platform in ('dy', 'bili', 'xhs'):
+            from desktop.browse import create_browser
+            self.browser = create_browser(self, self.client)
             self.client = self.browser
             setattr(self.crawler, attr, self.browser)
         if self.platform == 'zhihu':
@@ -246,10 +248,16 @@ class DesktopCrawler:
                 try:
                     # 带回复时一条要二十来次请求，节流排队也算在里面，只兜底真正卡住的情况
                     async with asyncio.timeout(300):
-                        await collector.fetch(item)
+                        if self.browser and self.platform in ('bili', 'xhs'):
+                            await self.browser.collect_comments(collector, item)
+                        else:
+                            await collector.fetch(item)
                     self.store.comment_state(item, 'completed')
                 except Exception as error:
                     # 被节流拒绝时后面的条目也一样会被拒，停下并告诉用户要等多久
+                    if self.browser and isinstance(error, CreatorError) and error.code in (
+                            'SEARCH_VERIFICATION_REQUIRED', 'WINDOW_IN_USE', 'AUTH_REQUIRED'):
+                        raise
                     ended = isinstance(error, CreatorError) and error.code in ENDED_CODES
                     throttled = (ended or throttle_detail(error)) and str(error)
                     failed = True

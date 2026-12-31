@@ -36,6 +36,13 @@ def encode_cursor(kind, **state):
     return base64.urlsafe_b64encode(raw).decode().rstrip('=')
 
 
+def page_cursor(runner, kind, **state):
+    token = getattr(getattr(runner, 'browser', None), 'page_token', None)
+    if token:
+        state['h'] = token
+    return encode_cursor(kind, **state)
+
+
 def decode_cursor(value, kind):
     if not value:
         return {}

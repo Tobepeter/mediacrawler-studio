@@ -2,7 +2,7 @@
 import asyncio
 import re
 
-from desktop.paging import (AUTHOR_LIMIT, EMPTY_PAGE_RETRIES, CreatorError, Page, count, creator_summary, decode_cursor, encode_cursor, feed_record, https_url,
+from desktop.paging import (AUTHOR_LIMIT, EMPTY_PAGE_RETRIES, CreatorError, Page, count, creator_summary, decode_cursor, page_cursor, feed_record, https_url,
                             invalid_cursor, wants_cards, is_index, walk)
 
 MAX_PAGES = 10
@@ -50,7 +50,7 @@ async def search_creators(runner, keyword, limit=10, cursor=None, requests=1):
     def result(next_page=None, next_skip=0):
         return {
             'items': list(found.values()),
-            'next_cursor': None if next_page is None else encode_cursor('xhs-user', q=keyword, p=next_page, s=next_skip, i=search_id),
+            'next_cursor': None if next_page is None else page_cursor(runner, 'xhs-user', q=keyword, p=next_page, s=next_skip, i=search_id),
             'has_more': next_page is not None,
         }
 
@@ -86,7 +86,7 @@ async def collect_search(runner, query, cursor=None, options=None):
 
     def publish(next_page=None, next_skip=0):
         more = next_page is not None
-        runner.emit('page', has_more=more, next_cursor=encode_cursor('xhs-search', q=query, p=next_page, i=search_id, s=next_skip) if more else None)
+        runner.emit('page', has_more=more, next_cursor=page_cursor(runner, 'xhs-search', q=query, p=next_page, i=search_id, s=next_skip) if more else None)
 
     async def fetch(position):
         response = await runner.client.get_note_by_keyword(query, search_id=search_id, page=position, **(options or {}))
@@ -164,7 +164,7 @@ async def collect_creator(runner, reference, cursor=None):
 
     def publish(next_position=None, next_skip=0):
         more = next_position is not None
-        runner.emit('page', has_more=more, next_cursor=encode_cursor('xhs-posts', c=identity, t=token, a=source, m=next_position, s=next_skip) if more else None)
+        runner.emit('page', has_more=more, next_cursor=page_cursor(runner, 'xhs-posts', c=identity, t=token, a=source, m=next_position, s=next_skip) if more else None)
 
     async def fetch(current):
         response = await runner.client.get_notes_by_creator(identity, current, xsec_token=token, xsec_source=source)
@@ -209,4 +209,4 @@ async def load_feed(runner, cursor=None):
         ))
     following = str(response.get('cursor_score') or '')
     more = bool(rows and following)
-    return {'items': items, 'next_cursor': encode_cursor('xhs-feed', c=following, i=index + len(rows)) if more else None, 'has_more': more}
+    return {'items': items, 'next_cursor': page_cursor(runner, 'xhs-feed', c=following, i=index + len(rows)) if more else None, 'has_more': more}

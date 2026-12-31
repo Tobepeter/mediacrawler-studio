@@ -49,7 +49,7 @@ def running(data_dir, platform, profile):
 
 
 def browse_mode(request, resident):
-    """没指定就按动作选：抖音看推荐、作品、评论、博主走页面，搜索和其他平台走接口"""
+    """按动作和游标选路线，已发出的接口游标继续走接口"""
     asked = request.get('browse') or 'auto'
     if request['platform'] == 'dy' and request['action'] == 'collect' and request.get('mode') == 'search' and request.get('cursor'):
         from desktop.paging import CreatorError, decode_cursor
@@ -61,6 +61,25 @@ def browse_mode(request, resident):
             if asked == 'api' or not resident:
                 raise CLIError('INVALID_CURSOR')
             return 'human'
+    if request['platform'] in ('bili', 'xhs') and request['action'] in ('feed', 'comments', 'collect', 'download'):
+        if request.get('cursor'):
+            from desktop.paging import CreatorError, decode_cursor
+            part = {'creator': 'posts', 'search': 'search'}.get(request.get('mode')) if request['action'] == 'collect' else request['action']
+            kind = 'comments' if part == 'comments' else f"{request['platform']}-{part}"
+            try:
+                state = decode_cursor(request['cursor'], kind)
+            except CreatorError:
+                raise CLIError('INVALID_CURSOR') from None
+            if 'h' not in state:
+                if asked == 'human':
+                    raise CLIError('INVALID_CURSOR')
+                return 'api'
+            if asked == 'api' or not resident or not isinstance(state['h'], str) or not state['h']:
+                raise CLIError('INVALID_CURSOR')
+            request['pageToken'] = state['h']
+            return 'human'
+        if asked == 'auto':
+            return 'human' if resident and not request.get('filters') else 'api'
     if asked != 'auto':
         return asked
     looking = request['action'] in ('feed', 'comments') or request['action'] in ('collect', 'download') and request.get('mode') in ('link', 'creator')

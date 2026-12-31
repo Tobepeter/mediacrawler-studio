@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlparse
 
 from desktop.paging import (EMPTY_PAGE_RETRIES, CreatorError, Page, announce_profile, count, creator_summary, decode_cursor,
-                            encode_cursor, feed_record, https_url, invalid_cursor, is_index, pick_by_name, walk, wants_cards)
+                            page_cursor, feed_record, https_url, invalid_cursor, is_index, pick_by_name, walk, wants_cards)
 
 SEARCH_MAX_PAGES = 10
 SEARCH_REQUESTS_PER_CALL = 3
@@ -84,7 +84,7 @@ async def search_creators(runner, keyword, limit=10, cursor=None, requests=SEARC
     def result(next_page=None, next_skip=0):
         return {
             'items': list(found.values()),
-            'next_cursor': None if next_page is None else encode_cursor('bili-user', q=keyword, p=next_page, s=next_skip),
+            'next_cursor': None if next_page is None else page_cursor(runner, 'bili-user', q=keyword, p=next_page, s=next_skip),
             'has_more': next_page is not None,
         }
 
@@ -167,7 +167,7 @@ async def collect_search(runner, query, cursor=None, options=None):
 
     def publish(next_page=None, next_skip=0):
         more = next_page is not None
-        runner.emit('page', has_more=more, next_cursor=encode_cursor('bili-search', q=query, p=next_page, s=next_skip) if more else None)
+        runner.emit('page', has_more=more, next_cursor=page_cursor(runner, 'bili-search', q=query, p=next_page, s=next_skip) if more else None)
 
     async def fetch(page):
         response = await checked(runner.client.search_video_by_keyword(query, page=page, **(options or {})))
@@ -200,7 +200,7 @@ async def collect_creator(runner, reference, cursor=None):
 
     def publish(next_page=None, next_skip=0):
         more = next_page is not None
-        runner.emit('page', has_more=more, next_cursor=encode_cursor('bili-posts', c=identity, p=next_page, s=next_skip) if more else None)
+        runner.emit('page', has_more=more, next_cursor=page_cursor(runner, 'bili-posts', c=identity, p=next_page, s=next_skip) if more else None)
 
     announced = bool(state or profile)
 
@@ -212,7 +212,7 @@ async def collect_creator(runner, reference, cursor=None):
         if rows and not announced:
             announced = True
             runner.emit('creator', creator=creator_summary('bili', identity, plain(rows[0].get('author')), SPACE + identity, source='video'))
-        return Page(rows, page + 1 if rows and (not is_index(total) or page * POSTS_PAGE_SIZE < total) else None)
+        return Page(rows, page + 1 if rows and (not is_index(total) or page * ((response.get('page') or {}).get('ps') or POSTS_PAGE_SIZE) < total) else None)
 
     async def save(row):
         # 主页列表没有点赞数，详情回来再补
@@ -238,4 +238,4 @@ async def load_feed(runner, cursor=None):
                 'bili', row['id'], plain(row.get('title')), (row.get('owner') or {}).get('name'),
                 f"https://www.bilibili.com/video/{row['bvid']}", row.get('pic'), (row.get('stat') or {}).get('like'), 'video', author_url(row.get('owner')),
             ))
-    return {'items': items, 'next_cursor': encode_cursor('bili-feed', p=page + 1), 'has_more': True}
+    return {'items': items, 'next_cursor': page_cursor(runner, 'bili-feed', p=page + 1), 'has_more': True}

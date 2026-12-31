@@ -18,7 +18,8 @@ class CommentCollector:
             from media_platform.bilibili.field import CommentOrderType
             if parent:
                 data = await self.client.get_video_level_two_comments(content_id, int(parent), cursor or 1, 20, CommentOrderType.DEFAULT)
-                more = int((data.get('page') or {}).get('count', 0)) > (cursor or 1) * 20
+                size = int((data.get('page') or {}).get('size') or 20)
+                more = int((data.get('page') or {}).get('count', 0)) > (cursor or 1) * size
                 next_cursor = (cursor or 1) + 1
             else:
                 data = await self.client.get_video_comments(content_id, next=cursor or 0)
