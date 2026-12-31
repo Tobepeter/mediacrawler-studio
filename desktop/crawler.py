@@ -21,6 +21,9 @@ from desktop.native_platforms import create_native
 from desktop.extra_platforms import ExtraCollector
 from var import crawler_type_var, source_keyword_var, request_keyword_var
 
+# 页面正在跳走时的报错
+LEAVING_PAGE = ('Execution context was destroyed', 'Cannot find context with specified id', 'Cannot find context with specified unique id')
+
 
 class DesktopCrawler:
     def __init__(self, request, page, emit):
@@ -61,7 +64,7 @@ class DesktopCrawler:
         self.context = PageContext(self.page, cdp)
         self.crawler.browser_context = self.context
         self.crawler.context_page = self.page
-        self.crawler.user_agent = await self.page.evaluate("() => navigator.userAgent")
+        self.crawler.user_agent = await self.settled(lambda: self.page.evaluate("() => navigator.userAgent"))
         self.page.on("response", self.account.observe)
         started = perf_counter()
         current = urlparse(self.page.url)
@@ -106,21 +109,19 @@ class DesktopCrawler:
             return await self.client.pong(self.context)
         return await self.client.pong()
 
+    async def settled(self, call):
+        # 页面正好自己跳转时（扫码后重载、作品不存在跳回首页），旧 JS 上下文会失效，等它跳完再试
+        for attempt in range(5):
+            try:
+                return await call()
+            except PlaywrightError as error:
+                if attempt == 4 or not any(message in str(error) for message in LEAVING_PAGE):
+                    raise
+                await asyncio.sleep(1)
+
     async def check_login(self):
-        # 扫码成功常伴随重载；旧 JS 上下文销毁不代表登录失败
         async with asyncio.timeout(15):
-            for attempt in range(5):
-                try:
-                    return await self.logged_in()
-                except PlaywrightError as error:
-                    transient = any(message in str(error) for message in (
-                        'Execution context was destroyed',
-                        'Cannot find context with specified id',
-                        'Cannot find context with specified unique id',
-                    ))
-                    if not transient or attempt == 4:
-                        raise
-                    await asyncio.sleep(1)
+            return await self.settled(self.logged_in)
 
     async def session_confirmed(self):
         # 单次检查超时只说明网络慢，不能据此判为未登录或结束扫码等待

@@ -193,6 +193,39 @@ async def test_missing_reply_button_is_not_reported_as_the_end(world):
     assert error.value.code == 'PAGE_CHANGED'
 
 
+async def test_reaches_a_target_far_above_and_gives_up_when_stuck(world):
+    """翻了很多评论再回头看前面的一条，隔得再远也要滑到"""
+    page, hand = world.page, world.visit().hand
+    await page.set_content('<style>body{margin:0}</style><button id="top" style="margin-top:900px">上面</button><div style="height:16000px"></div>'
+                           '<div id="fixed" style="position:fixed;top:-500px">够不着</div>')
+    await page.evaluate('scrollTo(0, 14000)')
+    assert await hand.reach(page.locator('#top'))
+    flicks, flick = [], hand.flick
+
+    async def count(distance):
+        flicks.append(distance)
+        await flick(distance)
+    hand.flick = count
+    assert not await hand.reach(page.locator('#fixed')) and len(flicks) <= 4
+
+
+async def test_open_survives_the_page_leaving_by_itself(world):
+    """作品不存在的页面过几秒自己跳回首页，正好撞上也要能打开"""
+    from playwright.async_api import Error
+    browser, goto, calls = world.visit(), world.page.goto, []
+
+    async def interrupted(url, **options):
+        calls.append(url)
+        if len(calls) == 1:
+            raise Error('Page.goto: Navigation to "x" is interrupted by another navigation to "y"')
+        return await goto(url, **options)
+    world.page.goto = interrupted
+    try:
+        assert (await browser.get_video_by_id('77'))['aweme_id'] == '77' and len(calls) == 2
+    finally:
+        world.page.goto = goto
+
+
 async def test_creator_pages_keep_positions(world):
     browser = world.visit()
     assert (await browser.get_user_info('MS4w'))['user']['nickname'] == '小狗'

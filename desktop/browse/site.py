@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlparse
 
+from playwright.async_api import Error as PlaywrightError
+
 from desktop.pacing import start_cooldown
 from desktop.paging import CreatorError
 
@@ -88,7 +90,14 @@ class Site:
     async def open(self, url):
         """打开一个地址，之前没用掉的数据作废"""
         self.loads.clear()
-        await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
+        try:
+            await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
+        except PlaywrightError as error:
+            # 页面正好自己跳走（作品不存在时会跳回首页），把这次打开顶掉了，再开一次
+            if 'interrupted by another navigation' not in str(error):
+                raise
+            self.loads.clear()
+            await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
 
     async def scroll(self, match, seconds=40):
         """像看列表一样往下滑，滑出符合的数据就停；到底了还没有返回 None"""

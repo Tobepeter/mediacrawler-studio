@@ -101,9 +101,10 @@ class Hand:
             await self.page.mouse.wheel(0, sign * part)
             await asyncio.sleep(random.uniform(0.012, 0.022))
 
-    async def reach(self, target, tries=14):
-        """滑到目标露在屏幕中段；滑不到返回 False"""
+    async def reach(self, target, tries=80):
+        """滑到目标露在屏幕中段；隔得远也一直滑，连着几下都不动才算滑不到，返回 False"""
         await self.rest()
+        stuck, last = 0, None
         for _ in range(tries):
             box = await target.bounding_box()
             if not box:
@@ -111,7 +112,12 @@ class Hand:
             _, height = await self.view()
             if height * 0.15 < box['y'] and box['y'] + min(box['height'], 60) < height * 0.85:
                 return True
+            stuck = stuck + 1 if last is not None and abs(box['y'] - last) < 2 else 0
+            if stuck >= 3:
+                return False
+            last = box['y']
             gap = box['y'] - height * random.uniform(0.35, 0.6)
-            await self.flick(max(min(gap, 700), -700))
+            far = random.uniform(600, 1100)
+            await self.flick(max(min(gap, far), -far))
             await asyncio.sleep(random.uniform(0.3, 0.8))
         return False
