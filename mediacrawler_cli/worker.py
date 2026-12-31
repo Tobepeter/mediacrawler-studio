@@ -203,9 +203,11 @@ async def execute(request, emit):
         await asyncio.gather(beat, return_exceptions=True)
 
 
-def pacing_usage():
-    from desktop.pacing import usage
-    return usage()
+def report_usage(emit):
+    from desktop.pacing import cli_policy, usage
+    if cli_policy['expired']:
+        emit('deadline')
+    emit('usage', **usage())
 
 
 def main(path):
@@ -235,14 +237,14 @@ def main(path):
     try:
         with FileLock(request['worker_lock'], timeout=0):
             items = asyncio.run(execute(request, emit))
-        emit('usage', **pacing_usage())
+        report_usage(emit)
         emit('complete', items=items)
     except Exception as error:
         if os.environ.get('MEDIACRAWLER_TRACE_ERRORS'):
             # 调试用：完整堆栈写到 stderr，可能带链接参数，不要贴到公开地方
             import traceback
             traceback.print_exc()
-        emit('usage', **pacing_usage())
+        report_usage(emit)
         from desktop.paging import CreatorError
         code = error.code if isinstance(error, CreatorError) else str(error)
         if not code.isupper() or len(code) > 60:

@@ -25,6 +25,41 @@ class CLIError(Exception):
         super().__init__(code)
 
 
+ACTIONS = {'login': '登录', 'status': '查登录状态', 'logout': '退出登录', 'check': '体检', 'comments': '看评论',
+           'feed': '看推荐', 'creator-search': '找博主', 'download': '下载或转写'}
+MODES = {'search': '搜索', 'link': '看作品', 'creator': '看博主作品'}
+# 到总时限前留一点时间：不再开始新动作，让手上这一步做完，剩下的才强制结束
+WIND_DOWN_SECONDS = 15
+
+
+def running(data_dir, platform, profile):
+    """正占着这个 profile 的命令在做什么、跑了几秒；说不清就返回 None"""
+    try:
+        owner = json.loads(paths(data_dir, platform, profile)[2].with_suffix('.json').read_text())
+        if alive(owner['supervisor']):
+            return {'action': owner['action'], 'seconds': max(0, round(time.time() - owner['started']))}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def visits_platform(request):
+    """这条命令会不会访问平台；登录、查状态这类冷却期间也放行"""
+    from desktop.pacing import PLATFORMS, SETUP_IN_COOLDOWN
+    return (request['platform'] in PLATFORMS and request['action'] not in (*SETUP_IN_COOLDOWN, 'network-check')
+            and not (request['action'] == 'download' and request.get('records')))
+
+
+def refuse_in_cooldown(request, run_id):
+    """冷却中直接拒绝，不开浏览器；常驻窗口还开着时，连查登录的请求也不发"""
+    from desktop.pacing import recheck
+    from desktop.paging import CreatorError
+    try:
+        recheck(request['platform'])
+    except CreatorError as error:
+        raise CLIError(error.code, run_id, retry_after=error.retry_after, detail=str(error)) from None
+
+
 def recover_locked(base):
     owner_path = base.with_suffix('.json')
     if not owner_path.exists():
@@ -65,10 +100,12 @@ def run(request):
     run_id = time.strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
     run_dir = root / 'runs' / request['platform'] / profile.name / run_id
     request.update(run_dir=str(run_dir), profile_dir=str(profile), supervisor=identity(os.getpid()), worker_lock=str(base) + '.worker')
-    lock = FileLock(str(base) + '.lock', timeout=request['lock_timeout'])
+    lock = FileLock(str(base) + '.lock')
+    waiting_until = time.monotonic() + request['lock_timeout']
     try:
         with FileLock(str(base) + '.recovery', timeout=request['lock_timeout']):
-            lock.acquire()
+            # 两把锁合起来等 lock_timeout，不是各等一遍
+            lock.acquire(timeout=max(0, waiting_until - time.monotonic()))
             recover_locked(base)
             with FileLock(str(base) + '.worker', timeout=0):
                 pass
@@ -93,7 +130,11 @@ def run(request):
     items = {}
     complete = False
     usage = None
+    expired = False
+    winding_down = False
     warnings = []
+    started = time.time()
+    label = MODES.get(request.get('mode'), '采集') if request['action'] == 'collect' else ACTIONS.get(request['action'], request['action'])
     error = None
     destination = request.get('output_dir')
     destination_created = False
@@ -111,6 +152,11 @@ def run(request):
         if request['action'] == 'download':
             request['download_dir'] = str(destination)
         profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        visiting = visits_platform(request)
+        if visiting and not request.get('no_throttle'):
+            usage = {'groups': {}, 'total': 0, 'budget': request.get('action_budget')}
+            refuse_in_cooldown(request, run_id)
+            usage = None
         # 常驻浏览器由这里（而不是 worker）启动：worker 退出时会结束自己的子进程，浏览器和看门进程要活得比一条命令久
         if chrome.enabled(request) and request['action'] != 'network-check' and not (request['action'] == 'download' and request.get('records')):
             session_file = chrome.session_path(root, request['platform'], profile.name)
@@ -120,6 +166,12 @@ def run(request):
                 raise CLIError('BROWSER_START_FAILED', run_id) from None
             request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position')}
             request['cdp']['session'] = str(session_file)
+        if visiting:
+            stop_at = time.time() + request['timeout'] - min(WIND_DOWN_SECONDS, request['timeout'] * 0.1)
+            # 调用方自己给了更早的截止时刻就照它的
+            winding_down = not request.get('stop_at') or stop_at < request['stop_at']
+            if winding_down:
+                request['stop_at'] = stop_at
         request_path = run_dir / 'request.json'
         atomic_json(request_path, request)
         command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-m', 'mediacrawler_cli']
@@ -154,7 +206,7 @@ def run(request):
                         records.append(record)
                         changed = True
                 if changed:
-                    atomic_json(base.with_suffix('.json'), {'supervisor': identity(os.getpid()), 'processes': records, 'run_id': run_id})
+                    atomic_json(base.with_suffix('.json'), {'supervisor': identity(os.getpid()), 'processes': records, 'run_id': run_id, 'action': label, 'started': started})
             except psutil.NoSuchProcess:
                 pass
             heartbeat = run_dir / 'heartbeat.json'
@@ -176,6 +228,8 @@ def run(request):
                         print(event['message'], file=sys.stderr)
                 elif event['type'] == 'page':
                     page.update(next_cursor=event.get('next_cursor'), has_more=event.get('has_more') is True)
+                elif event['type'] == 'deadline':
+                    expired = winding_down
                 elif event['type'] == 'usage':
                     usage = {key: value for key, value in event.items() if key != 'type'}
                 elif event['type'] == 'creator':
@@ -188,10 +242,14 @@ def run(request):
                 elif event['type'] == 'state':
                     print(event.get('message', ''), file=sys.stderr)
                 elif event['type'] == 'failure':
+                    if event['code'] == 'DEADLINE_REACHED' and winding_down:
+                        raise CLIError('TASK_TIMEOUT', run_id)
                     raise CLIError(event['code'], run_id, event.get('candidates'), event.get('retry_after'), event.get('message'))
             except queue.Empty:
                 if process.poll() is not None and not reader.is_alive():
                     break
+        if expired:
+            raise CLIError('TASK_TIMEOUT', run_id)
         if warnings:
             # 下载、转写、识别一条都没成功且原因相同时，直接报这个原因，调用方不必逐条看
             codes = set(warnings)

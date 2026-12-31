@@ -108,6 +108,96 @@ def test_deadline_kills_worker_and_preserves_partial(tmp_path, monkeypatch, caps
     recover(tmp_path, 'bili', 'default')
 
 
+def test_cooldown_refuses_before_starting_anything(tmp_path, monkeypatch, capsys):
+    import mediacrawler_cli.runtime as runtime
+    from desktop.pacing import start_cooldown
+    start_cooldown('bili')
+    monkeypatch.setattr(runtime.chrome, 'enabled', lambda request: pytest.fail('冷却中不该去开浏览器'))
+    monkeypatch.setattr(runtime.subprocess, 'Popen', lambda *args, **kwargs: pytest.fail('冷却中不该启动采集'))
+    with pytest.raises(CLIError, match='RATE_COOLDOWN') as error:
+        run(request(tmp_path))
+    assert 0 < error.value.retry_after <= 900
+    summary = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert summary['usage']['total'] == 0 and summary['usage_complete']
+    recover(tmp_path, 'bili', 'default')
+
+
+@pytest.mark.parametrize('values', [{'action': 'status'}, {'no_throttle': True}])
+def test_cooldown_still_allows_login_checks_and_bypass(tmp_path, monkeypatch, values):
+    from desktop.pacing import start_cooldown
+    start_cooldown('bili')
+    fake_worker(monkeypatch, 'import json; print(json.dumps({"type":"complete","items":[{"id":"a"}]}))')
+    assert run({**request(tmp_path), **values}) == [{'id': 'a'}]
+
+
+@pytest.mark.parametrize('stop_at,event,code', [
+    (None, {'type': 'failure', 'code': 'DEADLINE_REACHED'}, 'TASK_TIMEOUT'),
+    (1, {'type': 'failure', 'code': 'DEADLINE_REACHED'}, 'DEADLINE_REACHED'),
+    # 到时间后某一条没取到只记了警告，也要说成时间到了
+    (None, {'type': 'deadline'}, 'TASK_TIMEOUT'),
+])
+def test_working_time_winds_down_before_the_hard_stop(tmp_path, monkeypatch, capsys, stop_at, event, code):
+    import mediacrawler_cli.runtime as runtime
+    written = []
+    original = runtime.atomic_json
+    monkeypatch.setattr(runtime, 'atomic_json', lambda path, value: (written.append((Path(path).name, value)), original(path, value)))
+    events = [{'type': 'item', 'item': {'id': 'a'}}, event] + ([{'type': 'complete', 'items': [{'id': 'a'}]}] if event['type'] == 'deadline' else [])
+    fake_worker(monkeypatch, f'import json; [print(json.dumps(e), flush=True) for e in {events!r}]')
+    value = {**request(tmp_path), 'timeout': 100, 'stop_at': stop_at}
+    began = runtime.time.time()
+    with pytest.raises(CLIError, match=code):
+        run(value)
+    assert json.loads(capsys.readouterr().out)['id'] == 'a'
+    sent = next(v for name, v in written if name == 'request.json')['stop_at']
+    assert sent == 1 if stop_at else began + 89 < sent < began + 95
+
+
+def test_worker_reports_that_time_ran_out():
+    from desktop import pacing
+    from desktop.paging import CreatorError
+    from mediacrawler_cli.worker import report_usage
+    kinds = []
+    try:
+        pacing.configure_cli(deadline=1, reset_usage=True)
+        report_usage(lambda kind, **payload: kinds.append(kind))
+        with pytest.raises(CreatorError, match='截止时间'):
+            pacing.take_turn('bili', 'search')
+        report_usage(lambda kind, **payload: kinds.append(kind))
+    finally:
+        pacing.configure_cli(reset_usage=True)
+    assert kinds == ['usage', 'deadline', 'usage']
+
+
+def test_busy_message_says_what_is_running(tmp_path):
+    _, _, base = paths(tmp_path, 'bili', 'default')
+    owner = {'supervisor': identity(os.getpid()), 'processes': [], 'action': '搜索', 'started': __import__('time').time() - 42}
+    atomic_json(base.with_suffix('.json'), owner)
+    args = ['search', '--platform', 'bili', '--query', 'x', '--data-dir', str(tmp_path)]
+    with FileLock(str(base) + '.lock'):
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 4 and '正在搜索，已经 4' in result.output
+        # 占着的命令已经不在了，就不说它在做什么
+        owner['supervisor']['created'] -= 1
+        atomic_json(base.with_suffix('.json'), owner)
+        assert '正在使用中' in CliRunner().invoke(app, args).output
+
+
+def test_lock_timeout_is_one_total_wait(tmp_path):
+    import threading
+    import time
+    _, _, base = paths(tmp_path, 'bili', 'default')
+    recovery = FileLock(str(base) + '.recovery', thread_local=False)
+    recovery.acquire()
+    timer = threading.Timer(0.6, recovery.release)
+    timer.start()
+    with FileLock(str(base) + '.lock'):
+        began = time.monotonic()
+        with pytest.raises(CLIError, match='PROFILE_BUSY'):
+            run({**request(tmp_path), 'lock_timeout': 1})
+        assert time.monotonic() - began < 1.4
+    timer.join()
+
+
 def test_recover_never_stops_live_owner(tmp_path):
     _, _, base = paths(tmp_path, 'bili', 'default')
     atomic_json(base.with_suffix('.json'), {'supervisor': identity(os.getpid()), 'processes': []})

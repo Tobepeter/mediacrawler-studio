@@ -42,6 +42,8 @@ VISIT_REQUESTS = 6
 STRIKE_SECONDS = 86400
 MAX_COOLDOWN_SECONDS = 21600
 OTHER = 'other'
+# 这些动作冷却期间也放行，免得登不上、查不了状态
+SETUP_IN_COOLDOWN = ('login', 'status', 'logout', 'connect', 'check', 'feature-check')
 MINUTES_10 = 600
 # 一次业务调用只算一次访问：外层已占用名额时，内层底层请求不再重复等待
 holding = contextvars.ContextVar('pacing_holding', default=False)
@@ -261,7 +263,7 @@ def recheck(platform):
     check_cooldown(state, now)
     deadline = cli_policy.get('deadline')
     if deadline and now >= deadline:
-        raise CreatorError('DEADLINE_REACHED', '到了这次运行的截止时间，不再发起新的访问')
+        raise past_deadline('到了这次运行的截止时间，不再发起新的访问')
 
 
 def write_state(path, state):
@@ -341,7 +343,7 @@ def reserve(platform, group_name, now=None, limit=None, limit_code='FEED_BUSY', 
             deadline = cli_policy.get('deadline')
             if deadline and now + retry_after >= deadline:
                 # 排到的位置在截止之后：不占名额、不发请求
-                raise CreatorError('DEADLINE_REACHED', '排队要等到截止时间之后，这次不再访问')
+                raise past_deadline('排队要等到截止时间之后，这次不再访问')
             start = now + retry_after
             free[group_name] = max(full_at, start) + human_gap(group.gap)
             # 打开页面时已经取了第一页，紧接着的翻页要按翻页间隔来
@@ -397,15 +399,21 @@ def record_bypass(platform, group_name, now=None):
 
 
 # 命令行按次设置，桌面端不用：只限制开始前的排队，开始后的翻页间隔是任务自身节奏
-cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None}
+cli_policy = {'queue_limit': None, 'queued': False, 'bypass': False, 'budget': None, 'used': {}, 'deadline': None, 'expired': False}
 
 
 def configure_cli(queue_limit=None, bypass=False, budget=None, reset_usage=False, deadline=None):
     """CLI 一次运行的节流策略；budget 是这次最多放行几次访问动作（U），None 不限；
     deadline 是截止时刻（Unix 秒），过了就不再放行，排队等到它之后的也不放行"""
-    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget, deadline=deadline)
+    cli_policy.update(queue_limit=queue_limit, queued=False, bypass=bypass, budget=budget, deadline=deadline, expired=False)
     if reset_usage:
         cli_policy['used'] = {}
+
+
+def past_deadline(message):
+    """到截止时间被拦下；上层可能只当成某条没取到，所以另外记一笔，结束时能说清是时间到了"""
+    cli_policy['expired'] = True
+    return CreatorError('DEADLINE_REACHED', message)
 
 
 def usage():
@@ -427,7 +435,7 @@ def take_turn(platform, group_name, limit=None, background=False, opening=False)
         raise CreatorError('BUDGET_EXHAUSTED', '这次分到的访问动作已用完')
     deadline = cli_policy.get('deadline')
     if deadline and time.time() >= deadline:
-        raise CreatorError('DEADLINE_REACHED', '到了这次运行的截止时间，不再发起新的访问')
+        raise past_deadline('到了这次运行的截止时间，不再发起新的访问')
     if cli_policy['bypass']:
         record_bypass(platform, group_name)
         wait = 0

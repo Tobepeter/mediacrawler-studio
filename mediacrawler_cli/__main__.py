@@ -150,8 +150,11 @@ def valid_quality(quality):
     return quality in ('best', 'worst') or bool(re.fullmatch(r'[1-9][0-9]{1,4}p', quality))
 
 
-def profile_busy_message(platform, profile):
-    return f'{platform}/{profile} 正在使用中，可稍后重试或用 --profile 选择其他配置'
+def profile_busy_message(platform, profile, data_dir=None):
+    from mediacrawler_cli.runtime import running
+    now = running(data_dir, platform, profile)
+    doing = f'正在{now["action"]}，已经 {now["seconds"]} 秒' if now else '正在使用中'
+    return f'{platform}/{profile} {doing}；一次只做一件事，请稍后再试，愿意等可以加 --lock-timeout 秒数'
 
 
 def invoke(action, platform, profile='default', data_dir=None, **options):
@@ -181,7 +184,7 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
             typer.echo(json.dumps({'type': 'platform', 'platform': platform, 'status': 'failed', 'policy': {**POLICY, 'qr_timeout_ms': options.get('qr_timeout_ms', POLICY['qr_timeout_ms'])},
                                   'error': {'code': 'TIMEOUT' if error.code == 'TASK_TIMEOUT' else 'UNKNOWN',
                                             'stage': 'worker', 'cause': error.code, 'retryable': True}}))
-        messages = {'SEARCH_VERIFICATION_REQUIRED': '平台要求验证，访问已暂停，请按 retry_after 秒后再试', 'RATE_WAIT_EXCEEDED': '排队时间超过 --max-wait，请按 retry_after 秒后再试，或调大 --max-wait', 'RATE_LIMITED': '操作太频繁，请按 retry_after 秒后再试，或调大 --max-wait', 'RATE_COOLDOWN': '平台要求过验证，冷却中，请按 retry_after 秒后再试', 'INVALID_CURSOR': '翻页游标无效，请从第一页重新开始', 'INVALID_CREATOR': '请使用博主主页链接、sec_uid 或名称', 'CREATOR_NOT_FOUND': '没有完全匹配的博主，可参考 candidates 改用 sec_uid', 'CREATOR_AMBIGUOUS': '有多位同名博主，请从 candidates 选择 sec_uid', 'CREATOR_PRIVATE': '这位博主的作品不公开', 'UNSUPPORTED_PLATFORM': '该平台暂不支持博主能力', 'PARTIAL_RESULT': '只取得部分结果，失败原因见各条的 code；有 next_cursor 时可稍后继续', 'ffmpeg_required': '需要先安装 FFmpeg', 'stt_incomplete': '语音转写模型不完整，运行 transcribe --check 查看缺什么', 'stt_unavailable': '本机没有可用的语音转写服务，运行 transcribe --check 查看', 'stt_busy': '语音转写服务正忙，请稍后再试', 'quality_unavailable': '没有所选画质', 'ocr_unavailable': '当前环境没有 OCR 依赖', 'video': '视频请用 transcribe 转文字', 'no_images': '这条作品没有图片', 'no_text': '图片里没有识别到文字', 'PROFILE_BUSY': profile_busy_message(platform, profile), 'OUTPUT_ERROR': '无法写入输出目录，请检查路径、权限和磁盘空间；已采结果仍输出到 stdout', 'STORAGE_ERROR': '无法写入工作缓存，请检查权限和磁盘空间', 'REMOTE_LOGOUT_UNCONFIRMED': '仅清除了本地登录态，未能确认平台登出', 'RECOVERY_REQUIRED': '请运行 session recover 检查占用', 'QR_DECODE_FAILED': '二维码无法解码，请改用 --login-mode image', 'QR_UNAVAILABLE': '未找到二维码，请显式使用 --login-mode browser 或运行 check', 'AUTH_REQUIRED': '请先运行 auth login，或移除 --non-interactive', 'VERIFICATION_REQUIRED': '平台要求验证，请显式使用 --login-mode browser 完成验证'}
+        messages = {'SEARCH_VERIFICATION_REQUIRED': '平台要求验证，访问已暂停，请按 retry_after 秒后再试', 'RATE_WAIT_EXCEEDED': '排队时间超过 --max-wait，请按 retry_after 秒后再试，或调大 --max-wait', 'RATE_LIMITED': '操作太频繁，请按 retry_after 秒后再试，或调大 --max-wait', 'RATE_COOLDOWN': '平台要求过验证，冷却中，请按 retry_after 秒后再试', 'INVALID_CURSOR': '翻页游标无效，请从第一页重新开始', 'INVALID_CREATOR': '请使用博主主页链接、sec_uid 或名称', 'CREATOR_NOT_FOUND': '没有完全匹配的博主，可参考 candidates 改用 sec_uid', 'CREATOR_AMBIGUOUS': '有多位同名博主，请从 candidates 选择 sec_uid', 'CREATOR_PRIVATE': '这位博主的作品不公开', 'UNSUPPORTED_PLATFORM': '该平台暂不支持博主能力', 'PARTIAL_RESULT': '只取得部分结果，失败原因见各条的 code；有 next_cursor 时可稍后继续', 'ffmpeg_required': '需要先安装 FFmpeg', 'stt_incomplete': '语音转写模型不完整，运行 transcribe --check 查看缺什么', 'stt_unavailable': '本机没有可用的语音转写服务，运行 transcribe --check 查看', 'stt_busy': '语音转写服务正忙，请稍后再试', 'quality_unavailable': '没有所选画质', 'ocr_unavailable': '当前环境没有 OCR 依赖', 'video': '视频请用 transcribe 转文字', 'no_images': '这条作品没有图片', 'no_text': '图片里没有识别到文字', 'PROFILE_BUSY': profile_busy_message(platform, profile, data_dir), 'TASK_TIMEOUT': f'到了最长工作时长（{request["timeout"]:g} 秒），已停下，拿到的结果照常输出；要跑更久就调大 --timeout', 'OUTPUT_ERROR': '无法写入输出目录，请检查路径、权限和磁盘空间；已采结果仍输出到 stdout', 'STORAGE_ERROR': '无法写入工作缓存，请检查权限和磁盘空间', 'REMOTE_LOGOUT_UNCONFIRMED': '仅清除了本地登录态，未能确认平台登出', 'RECOVERY_REQUIRED': '请运行 session recover 检查占用', 'QR_DECODE_FAILED': '二维码无法解码，请改用 --login-mode image', 'QR_UNAVAILABLE': '未找到二维码，请显式使用 --login-mode browser 或运行 check', 'AUTH_REQUIRED': '请先运行 auth login，或移除 --non-interactive', 'VERIFICATION_REQUIRED': '平台要求验证，请显式使用 --login-mode browser 完成验证'}
         message = messages.get(error.code) or error.detail or error.code
         typer.echo(json.dumps({'code': error.code, 'message': message,
                                **({'detail': error.detail} if error.detail and error.detail != message else {}),
@@ -602,7 +605,7 @@ def session_recover(platform: str = typer.Option(...), profile: str = 'default',
         typer.echo(json.dumps({'recovered': True}))
     except (CLIError, RuntimeError) as error:
         busy = str(error) == 'PROFILE_BUSY'
-        detail = {'code': str(error), 'message': profile_busy_message(platform, profile) if busy else '仍有残留进程或锁无法清理，请检查后重试', 'retryable': busy}
+        detail = {'code': str(error), 'message': profile_busy_message(platform, profile, data_dir) if busy else '仍有残留进程或锁无法清理，请检查后重试', 'retryable': busy}
         typer.echo(json.dumps(detail, ensure_ascii=False), err=True)
         # 退出码和其他命令一致：4 是 profile 占用，其余是 5
         raise typer.Exit(4 if busy else 5)
@@ -637,7 +640,7 @@ def session_open(platform: str = typer.Option(...), profile: str = 'default', da
             state = chrome.update(path, hold=True, fresh=False)
             chrome.center(state)
     except Timeout:
-        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile), 'retryable': True}, ensure_ascii=False), err=True)
+        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile, data_dir), 'retryable': True}, ensure_ascii=False), err=True)
         raise typer.Exit(4)
     typer.echo(json.dumps({'open': True, 'hold': True, 'sound': sound}))
 
@@ -657,7 +660,7 @@ def session_close(platform: str = typer.Option(...), profile: str = 'default', d
         with FileLock(str(base) + '.lock', timeout=0):
             chrome.close(state, path)
     except Timeout:
-        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile), 'retryable': True}, ensure_ascii=False), err=True)
+        typer.echo(json.dumps({'code': 'PROFILE_BUSY', 'message': profile_busy_message(platform, profile, data_dir), 'retryable': True}, ensure_ascii=False), err=True)
         raise typer.Exit(4)
     typer.echo(json.dumps({'closed': True}))
 

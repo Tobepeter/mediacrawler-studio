@@ -5,7 +5,7 @@ from playwright.async_api import Error as PlaywrightError
 from urllib.parse import urlparse
 from time import perf_counter, time
 from desktop.login_flow import open_login, SESSION_COOKIES
-from desktop.pacing import PLATFORMS, configure_cli, log_only, pace_client, recheck, reporter, throttle_detail, wait_turn
+from desktop.pacing import PLATFORMS, SETUP_IN_COOLDOWN, configure_cli, log_only, pace_client, recheck, reporter, throttle_detail, wait_turn
 from desktop.paging import PAGED_SEARCH_PLATFORMS, CreatorError
 import config
 from desktop.links import resolve_link
@@ -20,9 +20,6 @@ from tools.browser_transport import use_browser
 from desktop.native_platforms import create_native
 from desktop.extra_platforms import ExtraCollector
 from var import crawler_type_var, source_keyword_var, request_keyword_var
-
-# 冷却期间仍要能打开平台页面的动作
-SETUP_IN_COOLDOWN = ('login', 'status', 'logout', 'connect', 'check', 'feature-check')
 
 
 class DesktopCrawler:
