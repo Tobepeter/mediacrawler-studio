@@ -48,6 +48,15 @@ def running(data_dir, platform, profile):
     return None
 
 
+def browse_mode(request):
+    """没指定就按动作选：抖音看推荐、作品、评论、博主走页面，搜索和其他平台走接口"""
+    asked = request.get('browse') or 'auto'
+    if asked != 'auto':
+        return asked
+    looking = request['action'] in ('feed', 'comments') or request['action'] in ('collect', 'download') and request.get('mode') in ('link', 'creator')
+    return 'human' if request['platform'] == 'dy' and request.get('cdp') and looking else 'api'
+
+
 def visits_platform(request):
     """这条命令会不会访问平台；登录、查状态这类冷却期间也放行"""
     from desktop.pacing import PLATFORMS, SETUP_IN_COOLDOWN
@@ -182,8 +191,9 @@ def run(request):
                 browser = chrome.ensure(root, request['platform'], profile.name, profile, base)
             except Exception:
                 raise CLIError('BROWSER_START_FAILED', run_id) from None
-            request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position')}
+            request['cdp'] = {key: browser.get(key) for key in ('port', 'target', 'fresh', 'window', 'position', 'mouse')}
             request['cdp']['session'] = str(session_file)
+        request['browse'] = browse_mode(request)
         if visiting:
             stop_at = time.time() + request['timeout'] - min(WIND_DOWN_SECONDS, request['timeout'] * 0.1)
             # 调用方自己给了更早的截止时刻就照它的
@@ -353,7 +363,7 @@ def run(request):
                 signal.signal(signal.SIGINT, interrupt)
     values = list(items.values())
     # 给调度脚本记账：这次实际放行了几次访问动作；worker 没报上来就是用量未知
-    print(json.dumps({'type': 'run-summary', 'run_id': run_id, 'usage': usage, 'usage_complete': usage is not None,
+    print(json.dumps({'type': 'run-summary', 'run_id': run_id, 'usage': usage, 'usage_complete': usage is not None, 'browse': request.get('browse'),
                       'error': error.code if error else None}, ensure_ascii=False), file=sys.stderr)
     if error is None and page['has_more'] is None:
         page['has_more'] = False

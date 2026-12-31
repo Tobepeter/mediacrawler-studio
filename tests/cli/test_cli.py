@@ -152,6 +152,34 @@ def test_working_time_winds_down_before_the_hard_stop(tmp_path, monkeypatch, cap
     assert sent == 1 if stop_at else began + 89 < sent < began + 95
 
 
+@pytest.mark.parametrize('values,expected', [
+    ({'action': 'feed'}, 'human'), ({'action': 'comments', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'creator'}, 'human'),
+    ({'action': 'download', 'mode': 'link'}, 'human'), ({'action': 'collect', 'mode': 'search'}, 'api'), ({'action': 'login'}, 'api'),
+    ({'action': 'feed', 'browse': 'api'}, 'api'), ({'action': 'collect', 'mode': 'search', 'browse': 'human'}, 'human'),
+    ({'action': 'feed', 'platform': 'bili'}, 'api'), ({'action': 'feed', 'cdp': None}, 'api'),
+])
+def test_browse_mode_follows_the_action(values, expected):
+    from mediacrawler_cli.runtime import browse_mode
+    assert browse_mode({'platform': 'dy', 'cdp': {'port': 1}, **values}) == expected
+
+
+@pytest.mark.parametrize('args', [['--platform', 'bili', '--browse', 'human'], ['--browse', 'human', '--headless'], ['--browse', 'x']])
+def test_browse_option_is_checked(monkeypatch, args):
+    monkeypatch.setattr('mediacrawler_cli.__main__.run', lambda request: pytest.fail('不该开始'))
+    assert CliRunner().invoke(app, ['feed', *args]).exit_code == 2
+
+
+@pytest.mark.parametrize('command', [
+    ['feed'], ['creator', 'posts', '--creator', 'https://www.douyin.com/user/MS4wA'], ['comments', '--source', 'https://www.douyin.com/video/1'], ['download', '--source', 'https://www.douyin.com/video/1'],
+    ['transcribe', '--source', 'https://www.douyin.com/video/1'], ['ocr', '--source', 'https://www.douyin.com/video/1'],
+])
+def test_window_and_browse_options_reach_the_task(monkeypatch, command):
+    seen = []
+    monkeypatch.setattr('mediacrawler_cli.__main__.run', lambda request: seen.append(request))
+    CliRunner().invoke(app, [*command, '--close', '--headless', '--browse', 'api'])
+    assert seen and seen[0]['close'] and seen[0]['headless'] and seen[0]['browse'] == 'api'
+
+
 STOPPABLE = '''
 import asyncio, sys
 from mediacrawler_cli import worker

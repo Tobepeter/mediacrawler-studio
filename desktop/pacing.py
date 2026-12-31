@@ -432,6 +432,12 @@ def acting():
         active['count'] -= 1
 
 
+def has_spare_time(seconds):
+    """还有没有余地做可有可无的事：被要求停下、快到时限、限了动作数时都没有"""
+    deadline = cli_policy.get('deadline')
+    return not cli_policy.get('stopping') and cli_policy['budget'] is None and (not deadline or time.time() + seconds < deadline)
+
+
 def request_stop(task, grace=STOP_GRACE_SECONDS):
     """要求停下：不再放行新的访问；手上有动作就等它做完，在排队或没在访问就马上停"""
     cli_policy['stopping'] = True

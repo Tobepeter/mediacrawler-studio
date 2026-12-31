@@ -91,6 +91,13 @@ async def execute(request, emit):
                 await session.detach()
 
             async def release(context):
+                browser = crawler and crawler.browser
+                if browser:
+                    browser.close()
+                    if cdp:
+                        # 记下鼠标停在哪，下一条命令从那里接着动
+                        from mediacrawler_cli import chrome
+                        chrome.update(cdp['session'], mouse=browser.hand.at)
                 # 常驻浏览器只断开连接，不关；自己拉起的才关
                 if cdp:
                     await attached['browser'].close()
@@ -106,6 +113,7 @@ async def execute(request, emit):
                                                request.get('comments', False), request.get('include_source', False))
                 return crawler
 
+            crawler = None
             context = await launch()
             try:
                 if not context.pages:
@@ -166,8 +174,11 @@ async def execute(request, emit):
                     from desktop.paging import CreatorError, decode_cursor, encode_cursor
                     # 只为拿到作品 ID，不把作品当结果输出
                     crawler.store.emit = lambda *args, **kwargs: None
-                    await crawler.detail()
-                    record = next(iter(crawler.store.items.values()), None)
+                    if crawler.browser:
+                        record = await crawler.browser.record(request['query'])
+                    else:
+                        await crawler.detail()
+                        record = next(iter(crawler.store.items.values()), None)
                     if not record:
                         raise CreatorError('NOT_FOUND', '没有找到这条作品')
                     state = decode_cursor(request.get('cursor'), 'comments')

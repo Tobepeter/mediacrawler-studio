@@ -25,6 +25,7 @@ from var import crawler_type_var, source_keyword_var, request_keyword_var
 class DesktopCrawler:
     def __init__(self, request, page, emit):
         self.request, self.page, self.emit = request, page, emit
+        self.browser = None  # 走页面时的抖音操作，见 desktop/browse
         self.platform = request["platform"]
         self.account = AccountProfile(self.platform)
         self.xhs_details = {}  # 本次任务已取得的笔记详情，媒体补全后释放
@@ -81,6 +82,12 @@ class DesktopCrawler:
         if "max_wait" in self.request:
             configure_cli(self.request["max_wait"], bool(self.request.get("no_throttle")), self.request.get("action_budget"), deadline=self.request.get("stop_at"))
         pace_client(self.client, self.platform, reporter(self.emit), self.request.get("waitLimit"), bool(self.request.get("background")))
+        if self.request.get('browse') == 'human' and self.platform == 'dy':
+            # 看推荐、作品、评论、博主走页面；在页面里搜另有一套，见 dy_browse
+            from desktop.browse.douyin import DouyinBrowser
+            self.browser = DouyinBrowser(self, self.client)
+            self.client = self.browser
+            setattr(self.crawler, attr, self.browser)
         if self.platform == 'zhihu':
             track_raw(self)
 
@@ -294,6 +301,9 @@ class DesktopCrawler:
                     raise RuntimeError("这是博主主页的分享链接，请粘贴主页完整链接或使用找博主")
                 # 解析出的完整链接直接交给上游，不让它再解析一次短链
                 query = resolved or query
+            # 上游只认 /video/，图文是 /note/；直接给编号都能认
+            work = re.search(r'/note/(\d+)', query)
+            query = work.group(1) if work else query
             config.DY_SPECIFIED_ID_LIST = [query]
             fetch = self.crawler.get_aweme_detail
 

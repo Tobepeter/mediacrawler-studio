@@ -143,6 +143,7 @@ ACTION_BUDGET = typer.Option(None, '--action-budget', min=1, help='这次最多�
 STOP_AT = typer.Option(None, '--stop-at', min=0, help='截止时刻（Unix 秒），过了就不再发起新的访问、排队排到它之后也不发，返回 DEADLINE_REACHED；定时任务用来守住静默时段和单轮时长')
 CLOSE = typer.Option(False, '--close', help='做完就关掉浏览器；默认留着给下一条命令接着用，空闲约 10 分钟自动关')
 HEADLESS = typer.Option(False, '--headless', help='用无头浏览器（没有显示器的环境才用）；默认是放在屏幕角落的普通 Chrome 窗口')
+BROWSE = typer.Option('auto', '--browse', help='human 像人一样操作页面，数据从页面自己加载的结果里读，慢一些；api 直接取接口，急用时选；默认 auto：抖音看推荐、作品、评论、博主走页面，其余走接口。实际走法见 stderr 的 run-summary')
 NO_THROTTLE = typer.Option(False, '--no-throttle', help='跳过本地节流直接请求，可能触发平台验证，只在排查时手动使用')
 
 
@@ -164,7 +165,7 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
                    mode='search', query='', limit=5, comments=False, replies=False,
                    qr='terminal', login_timeout=300, timeout=900,
                    non_interactive=False, lock_timeout=0, format='jsonl',
-                   max_wait=DEFAULT_MAX_WAIT, no_throttle=False, action_budget=None, stop_at=None, close=False, headless=False)
+                   max_wait=DEFAULT_MAX_WAIT, no_throttle=False, browse='auto', action_budget=None, stop_at=None, close=False, headless=False)
     request.update(options)
     if request['max_wait'] > DEFAULT_MAX_WAIT and request['max_wait'] >= request['timeout']:
         raise typer.BadParameter('--timeout 要大于 --max-wait，否则排队途中任务就超时了')
@@ -173,6 +174,10 @@ def invoke(action, platform, profile='default', data_dir=None, **options):
         request['timeout'] = max(request['timeout'], request['login_timeout'] + 60)
     if request['replies'] and not request['comments']:
         raise typer.BadParameter('--replies 要和 --comments 一起用')
+    if request['browse'] not in ('auto', 'api', 'human'):
+        raise typer.BadParameter('--browse 是 auto、api 或 human')
+    if request['browse'] == 'human' and (platform != 'dy' or request['headless']):
+        raise typer.BadParameter('--browse human 目前只支持抖音，并且要有窗口（不能加 --headless）')
     if request['no_throttle']:
         typer.echo('已跳过本地节流，这次请求可能触发平台验证', err=True)
     if request['qr'] not in ('terminal', 'image', 'browser') or request['format'] not in ('json', 'jsonl'):
@@ -206,7 +211,7 @@ def collect(platform: str = typer.Option(...), query: Optional[str] = None, url:
             quality: str = typer.Option('best', help='推荐画质：best、worst 或具体高度如 720p；保留全部候选，指定档位缺失不静默降级'),
             media: bool = typer.Option(True, '--media/--no-media', help='默认补齐媒体、字幕、章节等能力；--no-media 只要列表字段，B站能省额度'),
             include_source: bool = typer.Option(False, help='附带上游标准化作品字段（不是账号信息或完整 HTTP 响应）'),
-            action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v', help='额外阶段日志写到 stderr，不改变 JSON 结果')):
+            action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v', help='额外阶段日志写到 stderr，不改变 JSON 结果')):
     """采集作品，默认返回完整能力与字幕正文，不自动下载视频、音频和图片
 
     示例：collect --platform bili --query Claude --limit 5 --quality worst
@@ -263,7 +268,7 @@ def creator_posts(reference: Optional[str] = typer.Option(None, '--creator', hel
                   output_dir: Optional[str] = None, comments: bool = False, replies: bool = False,
                   quality: str = typer.Option('best', help='best、worst 或 720p 等'),
                   media: bool = typer.Option(True, '--media/--no-media', help='默认补齐媒体、字幕等能力；--no-media 只要列表字段，B站能省额度'),
-                  include_source: bool = False, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                  include_source: bool = False, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """按主页顺序翻页采集博主作品，末行 type=page 给出 next_cursor 与博主资料
 
     单次最多 100 条，继续传 --cursor；has_more=false 表示已到末尾。翻页位置精确到页内，不漏条
@@ -294,7 +299,7 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
                    include_source: bool = False,
                    cards: bool = typer.Option(False, '--cards', help='只要列表卡片（标题、作者、链接、封面、点赞），不逐条取详情；小红书和 B站一页省下十几次详情请求，要正文再用 collect --url'),
                    max_pages: Optional[int] = typer.Option(None, '--max-pages', min=1, max=10, help='这次最多翻几页，翻完停在下一页开头，next_cursor 从那里继续'),
-                   browse: str = typer.Option('api', '--browse', help='api 直接取接口（默认）；human 像人一样在页面里搜：打字回车、慢慢往下滑，数据从页面自己加载的结果里读，目前只有抖音'),
+                   browse: str = typer.Option('auto', '--browse', help='auto 和 api 直接取接口；human 像人一样在页面里搜：打字回车、慢慢往下滑，目前只有抖音，而且很容易弹验证'),
                    action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """按关键词分页采集作品，末行 type=page 给出 next_cursor
 
@@ -307,10 +312,6 @@ def search_command(query: Optional[str] = typer.Option(None, help='关键词；�
         raise typer.BadParameter('--quality 使用 best、worst 或如 720p')
     if not (query or '').strip() and not cursor:
         raise typer.BadParameter('需要 --query 或 --cursor')
-    if browse not in ('api', 'human'):
-        raise typer.BadParameter('--browse 是 api 或 human')
-    if browse == 'human' and (platform != 'dy' or headless):
-        raise typer.BadParameter('--browse human 目前只支持抖音，并且要有窗口（不能加 --headless）')
     options = dict(locals())
     options['query'] = (query or '').strip()
     options['listCards'] = options['cardsOnly'] = options.pop('cards')
@@ -360,7 +361,7 @@ def comments_command(source: str = typer.Option(..., help='作品页面链接'),
                      parent: Optional[str] = typer.Option(None, help='主评论 ID，传了就取这条评论的回复'),
                      platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                      non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                     timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
+                     timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
                      format: str = 'jsonl'):
     """取一页评论，支持 B 站、抖音、小红书
 
@@ -377,14 +378,14 @@ def comments_command(source: str = typer.Option(..., help='作品页面链接'),
     if platform not in ('bili', 'dy', 'xhs') or not allowed(source, platform):
         raise typer.BadParameter('评论支持 B 站、抖音、小红书的 HTTPS 作品链接')
     invoke('comments', platform, profile, data_dir, query=source, mode='link', limit=1, cursor=cursor, parent=parent, paged=True,
-           non_interactive=non_interactive, qr=qr, timeout=timeout, verbose=verbose, format=format, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
+           non_interactive=non_interactive, qr=qr, timeout=timeout, verbose=verbose, format=format, browse=browse, close=close, headless=headless, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
 
 
 @app.command('feed')
 def feed_command(cursor: Optional[str] = typer.Option(None, help='上一页返回的 next_cursor'),
                  platform: str = 'dy', profile: str = 'default', data_dir: Optional[str] = None,
                  non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                 timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
+                 timeout: int = typer.Option(180, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False,
                  format: str = 'jsonl'):
     """刷一页首页推荐，支持 B 站、抖音、小红书、知乎
 
@@ -398,7 +399,7 @@ def feed_command(cursor: Optional[str] = typer.Option(None, help='上一页返�
     if platform not in FEED_PLATFORMS:
         raise typer.BadParameter('推荐支持：' + ', '.join(FEED_PLATFORMS))
     invoke('feed', platform, profile, data_dir, cursor=cursor, paged=True, non_interactive=non_interactive, qr=qr,
-           timeout=timeout, verbose=verbose, format=format, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
+           timeout=timeout, verbose=verbose, format=format, browse=browse, close=close, headless=headless, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
 
 
 @app.command('transcribe')
@@ -408,7 +409,7 @@ def transcribe_command(file: Optional[str] = typer.Option(None, '--file', help='
                        check_only: bool = typer.Option(False, '--check', help='只检查 stt 服务是否可用'),
                        platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                        non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                       timeout: int = typer.Option(1800, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                       timeout: int = typer.Option(1800, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """把视频转成带时间戳的文字，有平台字幕时直接用字幕
 
     需要 stt 语音转写服务（127.0.0.1:29556）：安装版自带，源码运行时用 vendor/stt 或本机的 stt 命令；模型不随包，--check 会列出缺什么
@@ -450,7 +451,7 @@ def transcribe_command(file: Optional[str] = typer.Option(None, '--file', help='
         invoke('download', platform, profile, data_dir, query=source or '', mode='link', limit=1,
                records=records, kind='video', quality='worst', variant_id=None, transcribe=True,
                output_dir=folder, save=True, non_interactive=non_interactive, qr=qr,
-               timeout=timeout, verbose=verbose, format='json', max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
+               timeout=timeout, verbose=verbose, format='json', browse=browse, close=close, headless=headless, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
 
 
 @app.command('ocr')
@@ -461,7 +462,7 @@ def ocr_command(file: Optional[str] = typer.Option(None, '--file', help='本地�
                 check_only: bool = typer.Option(False, '--check', help='只检查当前环境能否识别图片'),
                 platform: Optional[str] = None, profile: str = 'default', data_dir: Optional[str] = None,
                 non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码、image 图片、browser 浏览器'),
-                timeout: int = typer.Option(900, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
+                timeout: int = typer.Option(900, min=1), action_budget: Optional[int] = ACTION_BUDGET, stop_at: Optional[float] = STOP_AT, close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = False):
     """识别图文帖图片里的文字，干货写在图里、正文只有一句“见图”时用
 
     直接调用 rapidocr 库，模型每次运行只加载一次，打包版已内置；视频请用 transcribe
@@ -515,7 +516,7 @@ def ocr_command(file: Optional[str] = typer.Option(None, '--file', help='本地�
         invoke('download', platform, profile, data_dir, query=source or '', mode='link', limit=1,
                records=records, kind='images', quality='best', variant_id=None, ocr=True,
                output_dir=folder, save=True, non_interactive=non_interactive, qr=qr,
-               timeout=timeout, verbose=verbose, format='json', max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
+               timeout=timeout, verbose=verbose, format='json', browse=browse, close=close, headless=headless, max_wait=max_wait, action_budget=action_budget, stop_at=stop_at, no_throttle=no_throttle)
 
 
 @app.command('download')
@@ -530,7 +531,7 @@ def download_command(source: Optional[str] = typer.Option(None, help='作品页�
                      variant_id: Optional[str] = typer.Option(None, help='--input 中指定媒体版本 ID'),
                      output_dir: Optional[str] = typer.Option(None, help='下载目录，每次创建独立子目录；默认 Downloads/MediaCrawler'),
                      non_interactive: bool = False, qr: str = typer.Option('terminal', '--login-mode', '--qr', help='terminal 终端二维码 / image 图片二维码 / browser 临时浏览器扫码；始终静音'),
-                     timeout: int = typer.Option(1800, min=1), max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v')):
+                     timeout: int = typer.Option(1800, min=1), close: bool = CLOSE, headless: bool = HEADLESS, browse: str = BROWSE, max_wait: float = MAX_WAIT, no_throttle: bool = NO_THROTTLE, verbose: bool = typer.Option(False, '--verbose', '-v')):
     """下载作品或已有媒体信息，共用桌面下载器，不自动安装 FFmpeg
 
     download --source '作品链接' --quality worst
@@ -577,7 +578,7 @@ def download_command(source: Optional[str] = typer.Option(None, help='作品页�
     invoke('download', platform, profile, data_dir, query=source or '', mode='link', limit=1,
            records=records, kind=kind, quality=quality, variant_id=variant_id,
            output_dir=output_dir, save=True, non_interactive=non_interactive, qr=qr,
-           timeout=timeout, verbose=verbose, format='json', max_wait=max_wait, no_throttle=no_throttle)
+           timeout=timeout, verbose=verbose, format='json', browse=browse, close=close, headless=headless, max_wait=max_wait, no_throttle=no_throttle)
 
 
 @auth.command('login')

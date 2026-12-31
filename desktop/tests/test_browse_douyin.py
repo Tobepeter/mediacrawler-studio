@@ -1,0 +1,293 @@
+"""用真的 Chromium 打开假的抖音页面：页面自己请求数据，动作只负责滑和点"""
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from desktop import pacing
+from desktop.browse import douyin, hand, site
+from desktop.browse.douyin import DouyinBrowser
+from desktop.browse.hand import CannotClick
+from desktop.browse.motion import plan
+from desktop.paging import CreatorError
+from mediacrawler_cli.browser import options
+
+PAGE = '''<!doctype html><meta charset="utf-8"><style>
+body{margin:0;height:100vh;overflow:hidden} .area{height:100vh;overflow-y:auto;margin-left:160px} nav{position:fixed;left:0;top:0;width:160px;height:100vh} .card{min-height:220px;border:1px solid #ddd}
+#captcha_container{position:fixed;inset:0;background:#fff}</style><nav></nav><div class="area"><div id="list"></div></div><script>
+const area = document.querySelector('.area'), list = document.querySelector('#list')
+const get = (path, query, method) => fetch('/aweme/' + path + '/?' + new URLSearchParams(query), {method}).then(r => r.json())
+const card = (html) => { const e = document.createElement('div'); e.className = 'card'; e.innerHTML = html; list.append(e); return e }
+const [, kind, id] = location.pathname.split('/')
+let next = 0, more = 1, busy = false
+async function load() {
+  if (busy || !more) return
+  busy = true
+  let data
+  if (kind === 'video' || kind === 'note') {
+    data = await get('v1/web/comment/list', {aweme_id: id, cursor: next})
+    for (const c of data.comments) {
+      const e = card(`<div id="tooltip_${c.cid}">${c.text}</div><i data-e2e="comment-digg">赞</i>` + (c.replies ? '<button class="comment-reply-expand-btn">展开</button>' : ''))
+      e.dataset.e2e = 'comment-item'
+      let at = 0
+      const expand = async event => {
+        const button = event.target, r = await get('v1/web/comment/list/reply', {item_id: id, comment_id: c.cid, cursor: at})
+        at = r.cursor
+        r.comments.forEach(x => e.insertAdjacentHTML('beforeend', `<div data-e2e="comment-item"><div id="tooltip_${x.cid}">回复</div></div>`))
+        button.remove()
+        // 和真实页面一样：点过一次后换成另一种按钮，旁边还有“收起”
+        if (r.has_more && !window.stuck) {
+          e.insertAdjacentHTML('beforeend', '<button class="more"><span>展开更多</span></button><button>收起</button>')
+          e.querySelector('.more').addEventListener('click', event => expand({target: event.currentTarget}))
+        }
+      }
+      e.querySelector('button')?.addEventListener('click', expand)
+    }
+    next = data.cursor
+  } else if (kind === 'user') {
+    data = await get('v1/web/aweme/post', {sec_user_id: id, max_cursor: next})
+    data.aweme_list.forEach(a => card(a.aweme_id))
+    next = data.max_cursor
+  } else {
+    data = await get('v2/web/module/feed', {refresh_index: ++next}, 'POST')
+    data.aweme_list.forEach(a => card(a.aweme_id))
+  }
+  more = data.has_more; busy = false
+}
+if (kind === 'video') get('v1/web/aweme/detail', {aweme_id: id})
+if (kind === 'user') get('v1/web/user/profile/other', {sec_user_id: id})
+load().then(() => list.children.length && load && 0)
+area.addEventListener('scroll', () => area.scrollTop + area.clientHeight > area.scrollHeight - 300 && load())
+if (location.search.includes('verify') || window.verify) document.body.insertAdjacentHTML('beforeend', '<div id="captcha_container">请完成安全验证</div>')
+</script>'''
+
+
+class Douyin:
+    """假平台：记下页面发了哪些请求"""
+
+    def __init__(self):
+        self.requests, self.verify, self.blank = [], False, False
+
+    def answer(self, path, query):
+        cursor = int(query.get('cursor') or query.get('max_cursor') or 0)
+        if path.endswith('/comment/list'):
+            rows = [{'cid': str(100 + i), 'text': f'评论{i}', 'replies': 5 if i == 12 else 0} for i in range(cursor, min(cursor + 5, 23))]
+            return {'comments': rows, 'cursor': cursor + 5, 'has_more': int(cursor + 5 < 23), 'status_code': 0}
+        if path.endswith('/comment/list/reply'):
+            return {'comments': [{'cid': str(900 + i)} for i in range(cursor, min(cursor + 3, 5))], 'cursor': cursor + 3, 'has_more': int(cursor + 3 < 5)}
+        if path.endswith('/aweme/detail'):
+            return {'aweme_detail': None if query['aweme_id'] == '404' else {'aweme_id': query['aweme_id'], 'desc': '标题'}}
+        if path.endswith('/profile/other'):
+            return {'user': {'nickname': '小狗', 'sec_uid': query['sec_user_id']}, 'status_code': 0}
+        if path.endswith('/aweme/post'):
+            page = {0: 1, 500: 2, 400: 3}[cursor]
+            return {'aweme_list': [{'aweme_id': f'{page}{i}'} for i in range(6)], 'max_cursor': 600 - page * 100, 'has_more': int(page < 3), 'status_code': 0}
+        start = int(query['refresh_index']) * 100
+        return {'aweme_list': [{'aweme_id': str(start + i)} for i in range(6)], 'has_more': 1, 'status_code': 0}
+
+    async def handle(self, route):
+        url = urlparse(route.request.url)
+        if route.request.resource_type == 'document':
+            html = '<!doctype html>' if self.blank else PAGE.replace('window.verify', 'true') if self.verify else PAGE
+            return await route.fulfill(content_type='text/html', body=html)
+        if '/aweme/' not in url.path:
+            return await route.fulfill(status=204)
+        query = {key: value[0] for key, value in parse_qs(url.query).items()}
+        path = url.path.rstrip('/')
+        self.requests.append((path.split('/web/')[1], query.get('cursor') or query.get('max_cursor') or query.get('refresh_index')))
+        await route.fulfill(content_type='application/json', body=json.dumps(self.answer(path, query)))
+
+
+@pytest.fixture
+async def world(tmp_path, monkeypatch):
+    from playwright.async_api import async_playwright
+    monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path))
+    # 排队间隔单独测过，这里只看动作
+    turns = []
+    monkeypatch.setattr(pacing, 'take_turn', lambda platform, group, *args, **kwargs: turns.append(group) or 0)
+    quick = lambda low, high: site.asyncio.sleep(0.15)
+    monkeypatch.setattr(site, 'pause', quick)
+    monkeypatch.setattr(douyin, 'pause', quick)
+    # 手上的动作照做，只是快十倍
+    monkeypatch.setattr(hand, 'asyncio', SimpleNamespace(sleep=lambda seconds: site.asyncio.sleep(seconds / 10)))
+    monkeypatch.setattr(douyin, 'GLANCE_CHANCE', 0)
+    fake = Douyin()
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True, **options(playwright))
+        page = await browser.new_page(viewport={'width': 1200, 'height': 700})
+        await page.route('**/*', fake.handle)
+        events = []
+        runner = SimpleNamespace(page=page, request={}, events=events, emit=lambda kind, **detail: events.append((kind, detail)))
+        api = SimpleNamespace(**{name: AsyncMock() for name in douyin.FROM_API})
+
+        def visit():
+            """像新的一条命令那样重新接上同一个页面"""
+            if runner.douyin:
+                runner.douyin.close()
+                runner.request['mouse'] = runner.douyin.hand.at
+            runner.douyin = DouyinBrowser(runner, api)
+            return runner.douyin
+        runner.douyin = None
+        yield SimpleNamespace(page=page, fake=fake, turns=turns, events=events, api=api, visit=visit)
+        runner.douyin.close()
+        await page.unroute_all(behavior='ignoreErrors')
+        await browser.close()
+
+
+async def test_work_and_first_comments_come_from_one_opening(world):
+    browser = world.visit()
+    assert (await browser.get_video_by_id('77'))['desc'] == '标题'
+    page = await browser.get_aweme_comments('77')
+    assert [c['cid'] for c in page['comments']][:5] == ['100', '101', '102', '103', '104'] and page['has_more']
+    assert world.turns == ['detail'] and world.fake.requests.count(('aweme/detail', None)) == 1
+
+
+async def test_comments_continue_across_commands_without_reopening(world):
+    first = await world.visit().get_aweme_comments('77')
+    second = await world.visit().get_aweme_comments('77', first['cursor'])
+    seen = [c['cid'] for c in first['comments'] + second['comments']]
+    assert len(seen) > 5 and seen == [str(100 + i) for i in range(len(seen))]
+    assert world.turns.count('detail') == 1
+    # 位置已经滑过去了：重新打开，从头滑到那里，不漏
+    again = await world.visit().get_aweme_comments('77', first['cursor'])
+    assert again['comments'][0]['cid'] == second['comments'][0]['cid'] and world.turns.count('detail') == 2
+
+
+async def test_replies_expand_the_right_comment_and_continue(world):
+    first = await world.visit().get_sub_comments('77', '112')
+    assert [c['cid'] for c in first['comments']] == ['900', '901', '902'] and first['has_more']
+    second = await world.visit().get_sub_comments('77', '112', first['cursor'])
+    assert [c['cid'] for c in second['comments']] == ['903', '904'] and not second['has_more']
+    # 都展开过了再要第一段：重新打开一次
+    again = await world.visit().get_sub_comments('77', '112')
+    assert [c['cid'] for c in again['comments']] == ['900', '901', '902']
+    assert (await world.visit().get_sub_comments('77', '101'))['comments'] == []
+
+
+async def test_missing_reply_button_is_not_reported_as_the_end(world):
+    await world.page.add_init_script('window.stuck = true')
+    with pytest.raises(CreatorError) as error:
+        await world.visit().get_sub_comments('77', '112', 3)
+    assert error.value.code == 'PAGE_CHANGED'
+
+
+async def test_creator_pages_keep_positions(world):
+    browser = world.visit()
+    assert (await browser.get_user_info('MS4w'))['user']['nickname'] == '小狗'
+    first = await browser.get_user_aweme_posts('MS4w', '')
+    second = await browser.get_user_aweme_posts('MS4w', str(first['max_cursor']))
+    assert [a['aweme_id'][0] for a in (first['aweme_list'][0], second['aweme_list'][0])] == ['1', '2']
+    third = await world.visit().get_user_aweme_posts('MS4w', str(second['max_cursor']))
+    assert third['aweme_list'][0]['aweme_id'] == '30' and not third['has_more']
+    assert world.turns.count('creator') == 1
+
+
+async def test_unknown_position_is_refused(world, monkeypatch):
+    browser = world.visit()
+    monkeypatch.setattr(browser.site, 'scroll', AsyncMock(return_value=None))
+    with pytest.raises(CreatorError) as error:
+        await browser.get_user_aweme_posts('MS4w', '12345')
+    assert error.value.code == 'INVALID_CURSOR'
+
+
+async def test_feed_scrolls_on_and_starts_over(world):
+    first = await world.visit().get_home_feed()
+    second = await world.visit().get_home_feed(2)
+    assert first['aweme_list'][0]['aweme_id'] == '100' and second['aweme_list'][0]['aweme_id'] >= '200'
+    assert world.turns == ['feed', 'feed_page']
+    await world.visit().get_video_by_id('77')
+    await world.visit().get_home_feed(3)  # 已经离开首页，只能重新打开
+    assert world.turns[-1] == 'feed'
+
+
+async def test_verification_stops_and_starts_cooldown(world):
+    world.fake.verify = True
+    with pytest.raises(CreatorError) as error:
+        await world.visit().get_video_by_id('77')
+    assert error.value.code == 'SEARCH_VERIFICATION_REQUIRED' and error.value.retry_after == 1800
+    with pytest.raises(CreatorError, match='冷却|暂停'):
+        pacing.recheck('dy')
+
+
+async def test_missing_data_is_reported_not_fetched_from_api(world, monkeypatch):
+    browser = world.visit()
+    wait = browser.site.wait
+    monkeypatch.setattr(browser.site, 'wait', lambda match, timeout: wait(match, 0.6))
+    assert await browser.get_video_by_id('404') == {}
+    world.fake.blank = True
+    with pytest.raises(CreatorError) as error:
+        await browser.get_video_by_id('78')
+    assert error.value.code == 'PAGE_CHANGED'
+    assert not any(getattr(world.api, name).await_count for name in douyin.FROM_API)
+
+
+async def test_hand_refuses_covered_or_account_changing_targets(world):
+    browser = world.visit()
+    await browser.get_video_by_id('77')
+    await world.page.locator('.comment-reply-expand-btn, [data-e2e="comment-item"]').first.wait_for()
+    with pytest.raises(CannotClick, match='会改动账号'):
+        await browser.hand.click(world.page.locator('[data-e2e="comment-digg"]').first)
+    await world.page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div style=\"position:fixed;inset:0\"></div>')")
+    with pytest.raises(CannotClick, match='盖住'):
+        await browser.hand.click(world.page.locator('[data-e2e="comment-item"]').first)
+
+
+async def test_new_connection_puts_the_mouse_where_it_was_left(world):
+    first = world.visit()
+    await first.get_home_feed()
+    await first.hand.rest()
+    # 换成新命令：页面对象不知道鼠标在哪，滚轮和点击都不能落到左上角
+    await world.page.mouse.move(0, 0)
+    second = world.visit()
+    await second.hand.rest()
+    await second.hand.flick(300)
+    await world.page.wait_for_function("document.querySelector('.area').scrollTop > 0")
+    await world.page.mouse.move(0, 0)
+    third = world.visit()
+    await third.hand.move(*third.hand.at)
+    assert await world.page.evaluate("document.querySelector('nav').matches(':hover')") is False
+
+
+async def test_glance_is_optional(world, monkeypatch):
+    monkeypatch.setattr(douyin, 'GLANCE_CHANCE', 1)
+    browser = world.visit()
+    await browser.get_home_feed()
+    world.turns.clear()
+    monkeypatch.setattr(douyin, 'has_spare_time', lambda seconds: False)
+    await browser.glance()
+    assert world.turns == []
+    monkeypatch.setattr(douyin, 'has_spare_time', lambda seconds: True)
+    await browser.get_video_by_id('77')
+    assert world.turns == ['feed_page', 'detail']
+
+
+async def test_record_only_needs_the_link(world):
+    browser = world.visit()
+    for link in ('https://www.douyin.com/video/77', 'https://www.douyin.com/note/77?x=1', 'https://www.douyin.com/user/a?modal_id=77'):
+        assert (await browser.record(link))['id'] == 'dy:77'
+    world.api.resolve_short_url.return_value = 'https://www.douyin.com/video/78?a=1'
+    assert (await browser.record('https://v.douyin.com/abc/'))['id'] == 'dy:78'
+
+
+def test_motion_is_smooth_and_matches_the_original_timing():
+    points = plan((100, 100), (600, 420), 40)
+    times = [point[0] for point in points]
+    steps = [abs(b[1] - a[1]) for a, b in zip(points, points[1:])]
+    assert times == sorted(times) and 180 <= times[-1] <= 1400 and points[-1][1:] == (600, 420)
+    assert max(steps) == max(steps[len(steps) // 4:-len(steps) // 4]) and steps[0] < 1 and steps[-1] < 1
+
+
+@pytest.mark.parametrize('browse,expected', [('human', True), ('api', False), (None, False)])
+async def test_crawler_swaps_in_the_browser_only_when_asked(monkeypatch, browse, expected):
+    from desktop.crawler import DesktopCrawler
+    api = SimpleNamespace(**{name: AsyncMock() for name in ('request', *douyin.FROM_API)})
+    native = SimpleNamespace(index_url='https://www.douyin.com', create=AsyncMock(return_value=api))
+    monkeypatch.setattr('desktop.crawler.create_native', lambda *args: (native, 'create', 'dy_client'))
+    monkeypatch.setattr('desktop.crawler.use_browser', lambda page: None)
+    page = SimpleNamespace(url='https://www.douyin.com/', on=lambda *args: None, evaluate=AsyncMock(return_value='ua'),
+                           context=SimpleNamespace(new_cdp_session=AsyncMock()))
+    crawler = DesktopCrawler({'platform': 'dy', 'action': 'feed', 'mode': 'search', 'query': '', 'limit': 5, 'reusePage': True, 'browse': browse}, page, lambda *args, **kwargs: None)
+    await crawler.setup()
+    assert isinstance(crawler.client, DouyinBrowser) == expected and native.dy_client is crawler.client
