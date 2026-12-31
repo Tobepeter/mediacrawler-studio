@@ -7,11 +7,20 @@ import time
 from desktop.browse.motion import plan
 
 # 按下前看清鼠标底下是什么：被别的层盖住，或落在会改动账号的按钮上，都不按
-UNDER = """(el, [x, y]) => {
+UNDER = """(el, [x, y, cover]) => {
   const hit = document.elementFromPoint(x, y)
-  if (!hit || !(el.contains(hit) || hit.contains(el))) return '被盖住了'
-  const mark = hit.closest('[data-e2e]')?.dataset.e2e || ''
-  return /follow|digg|like|collect|share/.test(mark) ? '会改动账号：' + mark : ''
+  if (!hit || !el.contains(hit)) return '被盖住了'
+  if (cover) {
+    const link = hit.closest('a')
+    if (hit.closest('button, [role="button"], input, [contenteditable="true"]') ||
+        (link && (link !== el || (link.target && link.target !== '_self')))) return '封面上有其他操作'
+  }
+  for (let node = hit; node; node = node.parentElement) {
+    const mark = node.dataset.e2e || ''
+    if (/follow|digg|like|collect|share/.test(mark)) return '会改动账号：' + mark
+    if (node.matches('[disabled], [aria-disabled="true"], [inert]')) return '不可操作'
+  }
+  return ''
 }"""
 
 STILL = 4  # 连着几下没进展，才算滑不动
@@ -70,7 +79,7 @@ class Hand:
         if not inside or not self.placed:
             await self.move(width * random.uniform(0.36, 0.62), height * random.uniform(0.4, 0.7), 200)
 
-    async def click(self, target, look=(0.25, 0.9)):
+    async def click(self, target, look=(0.25, 0.9), *, cover=False):
         box = await target.bounding_box()
         if not box:
             raise CannotClick('看不见')
@@ -80,7 +89,7 @@ class Hand:
             raise CannotClick('在屏幕外')
         await self.move(x, y, min(box['width'], box['height']))
         await asyncio.sleep(random.uniform(*look))
-        problem = await target.evaluate(UNDER, list(self.at))
+        problem = await target.evaluate(UNDER, [*self.at, cover])
         if problem:
             raise CannotClick(problem)
         await self.page.mouse.down()

@@ -51,6 +51,16 @@ def running(data_dir, platform, profile):
 def browse_mode(request, resident):
     """没指定就按动作选：抖音看推荐、作品、评论、博主走页面，搜索和其他平台走接口"""
     asked = request.get('browse') or 'auto'
+    if request['platform'] == 'dy' and request['action'] == 'collect' and request.get('mode') == 'search' and request.get('cursor'):
+        from desktop.paging import CreatorError, decode_cursor
+        try:
+            state = decode_cursor(request['cursor'], 'search')
+        except CreatorError:
+            raise CLIError('INVALID_CURSOR') from None
+        if state.get('h'):
+            if asked == 'api' or not resident:
+                raise CLIError('INVALID_CURSOR')
+            return 'human'
     if asked != 'auto':
         return asked
     looking = request['action'] in ('feed', 'comments') or request['action'] in ('collect', 'download') and request.get('mode') in ('link', 'creator')

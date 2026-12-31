@@ -46,9 +46,9 @@ async def pause(low, high):
 
 
 class Site:
-    def __init__(self, page, hand, kinds, note=lambda load: None):
+    def __init__(self, page, hand, kinds, note=lambda load: None, before_scroll=None):
         """kinds：数据种类到接口路径的映射，只收这些；note：每收到一份先过目一下"""
-        self.note = note
+        self.note, self.before_scroll = note, before_scroll
         self.page, self.hand, self.kinds = page, hand, kinds
         self.loads, self.reading, self.arrived = [], set(), asyncio.Event()
         self.counts = Counter()
@@ -102,17 +102,23 @@ class Site:
             except asyncio.TimeoutError:
                 pass
 
-    async def open(self, url):
-        """打开一个地址，之前没用掉的数据作废"""
+    def reset(self):
+        # 注销上一页还没读完的响应，尤其是相同网址的重开
+        for task in self.reading:
+            task.cancel()
         self.loads.clear()
         self.counts.clear()
+
+    async def open(self, url):
+        """打开一个地址，之前没用掉的数据作废"""
+        self.reset()
         try:
             await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
         except PlaywrightError as error:
             # 页面正好自己跳走（作品不存在时会跳回首页），把这次打开顶掉了，再开一次
             if 'interrupted by another navigation' not in str(error):
                 raise
-            self.loads.clear()
+            self.reset()
             await self.page.goto(url, wait_until='domcontentloaded', timeout=20000)
 
     async def scroll(self, match):
@@ -125,6 +131,8 @@ class Site:
         flicks, still, grown = 0, 0, 0
         last = await self.position()
         while True:
+            if self.before_scroll:
+                await self.before_scroll()
             back = random.random() < 0.06
             await self.hand.flick(-random.randint(90, 240) if back else random.randint(260, 640))
             flicks += 1

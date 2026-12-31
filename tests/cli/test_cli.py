@@ -164,6 +164,18 @@ def test_browse_mode_follows_the_action(values, expected):
     assert browse_mode({'platform': 'dy', **values}, values.pop('resident', True)) == expected
 
 
+def test_search_cursor_keeps_the_browser_on_auto():
+    from desktop.paging import encode_cursor
+    from mediacrawler_cli.runtime import browse_mode
+    request = dict(platform='dy', action='collect', mode='search', cursor=encode_cursor('search', h=1, n=1, q='大理'))
+    assert browse_mode(request, True) == 'human'
+    with pytest.raises(CLIError, match='INVALID_CURSOR'):
+        browse_mode(request, False)
+    with pytest.raises(CLIError, match='INVALID_CURSOR'):
+        browse_mode({**request, 'browse': 'api'}, True)
+    assert browse_mode({**request, 'cursor': encode_cursor('search', q='大理', o=10)}, True) == 'api'
+
+
 def looking(tmp_path, monkeypatch, lock_timeout=0):
     from mediacrawler_cli import runtime
     monkeypatch.setenv('MEDIACRAWLER_DATA_DIR', str(tmp_path / 'pacing'))

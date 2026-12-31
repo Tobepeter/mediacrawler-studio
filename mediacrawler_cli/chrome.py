@@ -266,6 +266,7 @@ def close(state, path=None):
             if alive(record):
                 psutil.Process(record['pid']).kill()
     if path:
+        Path(path).with_suffix('.list.cache').unlink(missing_ok=True)
         Path(path).unlink(missing_ok=True)
 
 
@@ -279,6 +280,7 @@ def keep(path):
         if state is None:
             return
         if not alive(state.get('chrome') or {}):
+            path.with_suffix('.list.cache').unlink(missing_ok=True)
             path.unlink(missing_ok=True)
             return
         if state.get('keeper', mine) != mine:

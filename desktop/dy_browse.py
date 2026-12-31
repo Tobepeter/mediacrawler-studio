@@ -4,7 +4,7 @@
 import asyncio
 import json
 import random
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
@@ -12,7 +12,7 @@ from desktop.browse import look
 from desktop.browse.hand import CannotClick
 from desktop.browse.site import BOTTOM_WAIT, CannotScroll
 from desktop.pacing import acting, start_cooldown
-from desktop.paging import CreatorError, decode_cursor, encode_cursor
+from desktop.paging import CreatorError, decode_cursor, encode_cursor, invalid_cursor, is_index
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
 FIRST_WAIT, BOX_WAIT = 20, 5000
@@ -53,8 +53,11 @@ def merge_pages(parts):
     return page
 
 
-def is_search(url):
-    return urlparse(url).path in SEARCH_PATHS
+def is_search(url, query=None):
+    parsed = urlparse(url)
+    keyword = parse_qs(parsed.query).get('keyword')
+    return (parsed.hostname in ('www.douyin.com', 'douyin.com') and parsed.path in SEARCH_PATHS
+            and (not keyword or not query or keyword == [query]))
 
 
 # 从首页、精选、推荐里搜，结果页地址的前半段各不相同
@@ -69,9 +72,9 @@ def on_results(url, query):
 class Responses:
     """收集页面自己加载的搜索结果，一次取一页"""
 
-    def __init__(self, page):
+    def __init__(self, page, query=None):
         self.page, self.queue = page, asyncio.Queue()
-        self.handler = lambda response: asyncio.ensure_future(self.take(response)) if is_search(response.url) else None
+        self.handler = lambda response: asyncio.ensure_future(self.take(response)) if is_search(response.url, query) else None
 
     async def take(self, response):
         try:
@@ -117,17 +120,31 @@ async def type_query(browser, query):
         await browser.missing('搜索框', error)
     except PlaywrightTimeout:
         await browser.missing('搜索框', f'等了 {BOX_WAIT // 1000} 秒')
-    keyboard = browser.page.keyboard
-    await pause(0.3, 0.9)
-    if await box.input_value():
-        await keyboard.press('Meta+A')
-        await keyboard.press('Backspace')
-    for char in query:
-        await keyboard.type(char, delay=random.randint(70, 180))
-        if char == ' ' or random.random() < 0.1:
-            await pause(0.2, 0.7)
-    await pause(0.4, 1.2)
-    await keyboard.press('Enter')
+
+    async def focused():
+        if not await box.evaluate('el => el === document.activeElement && !el.disabled && !el.readOnly', timeout=BOX_WAIT):
+            await browser.missing('搜索框', '输入焦点已改变，已停止输入')
+
+    try:
+        await pause(0.3, 0.9)
+        await focused()
+        previous = await box.input_value(timeout=BOX_WAIT)
+        if previous != query:
+            if previous:
+                await box.fill('', timeout=BOX_WAIT)
+            for char in query:
+                await focused()
+                await browser.page.keyboard.type(char, delay=random.randint(70, 180))
+                if char == ' ' or random.random() < 0.1:
+                    await pause(0.2, 0.7)
+        await pause(0.4, 1.2)
+        await browser.guard()
+        await focused()
+        if await box.input_value(timeout=BOX_WAIT) != query:
+            await browser.missing('搜索框', '框里的内容与关键词不符，未提交')
+        await browser.page.keyboard.press('Enter')
+    except PlaywrightTimeout:
+        await browser.missing('搜索框', '输入时搜索框消失或无法编辑，未提交')
 
 
 async def scroll_for_more(browser, responses):
@@ -151,54 +168,79 @@ async def check_page(runner, response):
 
 
 async def human_search(runner, query, cursor, save):
-    """--browse human 的关键词搜索：第一页在搜索框里打字，之后在同一个页面里往下滑；
-    游标只记关键词和滑到第几页，续页时页面还停在这个搜索结果上就接着滑，不在就重新搜"""
+    """按页面和页内偏移续采。只读了一部分时，先消费同一份响应，不能直接滑到下一页"""
     state = decode_cursor(cursor, 'search')
-    if state and (not state.get('h') or not isinstance(state.get('q'), str)):
-        raise CreatorError('INVALID_CURSOR', '这个游标不是拟人浏览给的，请从第一页重新开始')
+    if state and (not state.get('h') or not isinstance(state.get('q'), str) or not is_index(state.get('n'), 1)
+                  or query and query != state['q']):
+        raise invalid_cursor()
     query = state.get('q') or query
-    seen = int(state.get('n') or 0)
-    browser = runner.browser
-    store = runner.store
+    seen, skip = state.get('n', 0), state.get('s', 0)
+    browser, store = runner.browser, runner.store
     requested = runner.request.get('max_pages')
     pages = requested if isinstance(requested, int) and requested > 0 else 1
 
-    def publish(more):
-        runner.emit('page', has_more=more, next_cursor=encode_cursor('search', q=query, h=1, n=seen) if more else None)
+    def publish(more, **extra):
+        cursor = encode_cursor('search', q=query, h=1, n=seen, **extra) if more else None
+        runner.emit('page', has_more=more, next_cursor=cursor)
 
-    with Responses(runner.page) as responses:
-        continuing = bool(state) and on_results(runner.page.url, query)
-        if state and not continuing:
-            runner.emit('log', level='info', event='browse-restart', detail={'reason': 'page-moved'})
+    continuing = bool(state) and on_results(runner.page.url, query)
+    cached = None
+    if continuing and 'modal_id' in parse_qs(urlparse(runner.page.url).query):
+        await browser.check()
+        raise CreatorError('PAGE_CHANGED', '搜索结果上还开着作品，请先回到列表再续采')
+    if skip:
+        await browser.check()
+        content = await browser.cache.read('search', state['token']) if continuing and state.get('token') else {}
+        if not content or content.get('query') != query:
+            raise CreatorError('INVALID_CURSOR', '这页搜索结果已更新或过期，请从第一页重新开始')
+        cached = content['response']
+        if skip >= len(cached['data']):
+            raise invalid_cursor()
+    elif state and not continuing:
+        runner.emit('log', level='info', event='browse-restart', detail={'reason': 'page-moved'})
+        seen = 0
+
+    with Responses(runner.page, query) as responses:
         for index in range(pages):
-            # 从回车或开始滑，到这一页读完存好，算一个动作，中途要求停下也先做完
             with acting():
-                if index == 0 and not continuing:
-                    async with browser.step('search'):
-                        await type_query(browser, query)
-                        response = await responses.next(FIRST_WAIT)
-                    if response is None:
-                        # 可能是弹了验证，也可能页面没反应，都不能当成没有结果
-                        await browser.missing('搜索结果', f'回车后等了 {FIRST_WAIT} 秒')
+                if index == 0 and cached:
+                    response = cached
                 else:
-                    async with browser.step('search_page'):
-                        response = await scroll_for_more(browser, responses)
-                await check_page(runner, response)
-                # 流式结果可能分几次到，稍等把同一页的剩余部分收齐
-                await asyncio.sleep(1.5)
-                for extra in responses.drain():
-                    response['data'] += extra.get('data') or []
-                    response.update({k: extra[k] for k in ('has_more', 'cursor', 'search_nil_info') if k in extra})
-                await check_page(runner, response)
-                seen += 1
-                browser.look(look.cards(len(response.get('data') or [])))
-                for row in response.get('data') or []:
+                    response = await load_results(runner, responses, query, index == 0 and not continuing)
+                    seen += 1
+                    browser.look(look.cards(len(response['data'])))
+                for offset in range(skip, len(response['data'])):
                     if len(store.ids) >= store.limit:
-                        break
-                    await save(row)
+                        token = await browser.cache.save('search', {'query': query, 'response': response})
+                        if not token:
+                            raise CreatorError('STORAGE_ERROR', '无法暂存这一页剩余的搜索结果')
+                        publish(True, s=offset, token=token)
+                        return
+                    await save(response['data'][offset])
+                skip = 0
                 more = response.get('has_more') not in (False, 0)
+                publish(more)
                 if not more or len(store.ids) >= store.limit:
-                    publish(more)
                     return
-            # 每页都记下位置：后面被拦下或停下时，从这里接着滑，不用重新搜
-            publish(True)
+
+
+async def load_results(runner, responses, query, first):
+    browser = runner.browser
+    if first:
+        async with browser.step('search'):
+            await type_query(browser, query)
+            response = await responses.next(FIRST_WAIT)
+        if response is None:
+            await browser.missing('搜索结果', f'回车后等了 {FIRST_WAIT} 秒')
+    else:
+        async with browser.step('search_page'):
+            response = await scroll_for_more(browser, responses)
+    await check_page(runner, response)
+    # 同一次滚动可能带回多份响应，任何一份要求验证或登录都必须停
+    await asyncio.sleep(1.5)
+    for extra in responses.drain():
+        await check_page(runner, extra)
+        response['data'] += extra.get('data') or []
+        response.update({k: extra[k] for k in ('has_more', 'cursor', 'search_nil_info') if k in extra})
+    await browser.check()
+    return response

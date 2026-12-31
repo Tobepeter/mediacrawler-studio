@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from desktop import dy_browse
+from desktop.browse.list_cache import ListCache
 from desktop.paging import CreatorError, decode_cursor
 
 
@@ -64,10 +65,20 @@ class FakePage:
             def filter(self, **kwargs):
                 return self
 
-            async def input_value(self):
+            async def evaluate(self, *args, **kwargs):
+                return True
+
+            async def fill(self, value, **kwargs):
+                page.typed = list(value)
+
+            async def input_value(self, **kwargs):
                 return ''.join(page.typed)
 
         self.keyboard, self.hand, self.box = Keyboard(), Hand(), Box()
+        self.cache = ListCache(self)
+
+    async def evaluate(self, script):
+        return [self.url, 10]
 
     def emit(self, path):
         if self.pages:
@@ -104,7 +115,7 @@ class FakePage:
 def runner(page, limit=50, max_pages=1):
     events = []
     store = SimpleNamespace(ids=set(), limit=limit)
-    browser = SimpleNamespace(page=page, hand=page.hand, site=page, check=page.check, missing=page.missing, step=page.step, look=page.looks.append)
+    browser = SimpleNamespace(page=page, cache=page.cache, hand=page.hand, site=page, guard=page.check, check=page.check, missing=page.missing, step=page.step, look=page.looks.append)
     return SimpleNamespace(page=page, browser=browser, store=store, request={'max_pages': max_pages}, events=events,
                            emit=lambda kind, **detail: events.append((kind, detail)))
 
@@ -212,3 +223,64 @@ def test_keeps_the_cursor_of_finished_pages_when_blocked_later(quick, monkeypatc
         run(task)
     last = [d for kind, d in task.events if kind == 'page'][-1]
     assert decode_cursor(last['next_cursor'], 'search')['n'] == 1
+
+def test_search_partial_last_page_resumes_without_wheeling_or_typing(quick):
+    page = FakePage([body([1, 2, 3], more=False)])
+    first, position = run(runner(page, limit=1))
+    second, position = run(runner(page, limit=1), position['next_cursor'])
+    third, end = run(runner(page), position['next_cursor'])
+    assert first + second + third == ['1', '2', '3']
+    assert not end['has_more'] and quick == ['search'] and page.clicks == 1 and not page.wheels
+
+
+def test_search_partial_page_cannot_be_replaced_by_a_different_page(quick):
+    page = FakePage([body([1, 2, 3])])
+    _, position = run(runner(page, limit=2))
+    for query in ('另一个词', ''):
+        if not query:
+            page.url = 'https://www.douyin.com/'
+        with pytest.raises(CreatorError) as error:
+            run(runner(page), position['next_cursor'], query)
+        assert error.value.code == 'INVALID_CURSOR'
+    assert quick == ['search']
+
+
+def test_search_ignores_other_keywords_and_hosts():
+    path = '/aweme/v1/web/general/search/single/?keyword=old'
+    assert dy_browse.is_search('https://www.douyin.com' + path, 'old')
+    assert not dy_browse.is_search('https://www.douyin.com' + path, 'new')
+    assert not dy_browse.is_search('https://example.org' + path, 'old')
+
+
+def test_comments_only_follow_contiguous_pages_and_deduplicate():
+    from desktop.browse.douyin import merge
+    from desktop.browse.site import Load
+
+    def page(start, ids):
+        return Load('comments', {'cursor': str(start)}, {'comments': [{'cid': i} for i in ids], 'cursor': start + 2, 'has_more': 1})
+
+    first, second, third = page(0, ['1', '2']), page(2, ['2', '3']), page(4, ['4'])
+    result = merge(first, [third, second, first], 'comments')
+    assert [row['cid'] for row in result['comments']] == ['1', '2', '3', '4']
+    assert result['cursor'] == 6 and merge(first, [third], 'comments')['cursor'] == 2
+
+
+def test_search_does_not_scroll_an_open_work(quick):
+    page = FakePage([body([1]), body([2])])
+    _, first = run(runner(page))
+    page.url += '&modal_id=99'
+    with pytest.raises(CreatorError) as error:
+        run(runner(page), first['next_cursor'])
+    assert error.value.code == 'PAGE_CHANGED' and not page.wheels and len(page.pages) == 1
+
+
+def test_list_cache_expires_and_is_private(tmp_path):
+    page = FakePage([])
+    session = tmp_path / 'dy-default.json'
+    cache = ListCache(page, session)
+    token = asyncio.run(cache.save('search', {'query': 'test'}))
+    assert cache.path.stat().st_mode & 0o777 == 0o600
+    assert not asyncio.run(ListCache(page, session).read('search', 'other'))
+    assert asyncio.run(ListCache(page, session).read('search', token)) == {'query': 'test'}
+    cache.data['expires'] = 0
+    assert not asyncio.run(cache.read('search', token)) and not cache.path.exists()

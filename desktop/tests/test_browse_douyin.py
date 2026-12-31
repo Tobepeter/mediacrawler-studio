@@ -427,3 +427,114 @@ async def test_crawler_swaps_in_the_browser_only_when_asked(monkeypatch, browse,
     crawler = DesktopCrawler({'platform': 'dy', 'action': 'feed', 'mode': 'search', 'query': '', 'limit': 5, 'reusePage': True, 'browse': browse}, page, lambda *args, **kwargs: None)
     await crawler.setup()
     assert isinstance(crawler.client, DouyinBrowser) == expected and native.dy_client is crawler.client
+
+
+async def test_search_never_submits_after_focus_or_value_change(world, monkeypatch):
+    from desktop import dy_browse
+    monkeypatch.setattr(dy_browse, 'pause', douyin.pause)
+    browser = world.visit()
+    await browser.get_home_feed()
+    await world.page.evaluate("""() => {
+        const other = document.createElement('input')
+        other.id = 'other'
+        document.body.appendChild(other)
+        document.querySelectorAll('input')[1].oninput = e => { if (e.target.value) other.focus() }
+    }""")
+    with pytest.raises(CreatorError, match='焦点'):
+        await dy_browse.type_query(browser, '不要误输入')
+    assert not await world.page.locator('#other').input_value()
+    await world.page.evaluate("() => {document.querySelectorAll('input')[1].oninput = e => {e.target.value = '变化'}}")
+    with pytest.raises(CreatorError, match='不符'):
+        await dy_browse.type_query(browser, '大理')
+    assert not hasattr(world.fake, 'searched')
+
+
+async def test_hand_checks_nested_and_disabled_controls(world):
+    browser = world.visit()
+    await world.page.set_content('<button data-e2e="follow"><span data-e2e="icon">图标</span></button><button disabled>确定</button>')
+    with pytest.raises(CannotClick, match='改动账号'):
+        await browser.hand.click(world.page.locator('span'))
+    with pytest.raises(CannotClick, match='不可操作'):
+        await browser.hand.click(world.page.locator('button').last)
+
+
+async def test_work_stops_if_verification_is_already_visible(world):
+    browser = world.visit()
+    await browser.get_home_feed()
+    await world.page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=captcha_container>请完成安全验证</div>')")
+    with pytest.raises(CreatorError) as error:
+        await browser.get_video_by_id('77')
+    assert error.value.code == 'SEARCH_VERIFICATION_REQUIRED'
+    assert world.page.url == douyin.HOME
+
+
+async def test_creator_cached_pages_survive_a_new_command_only_in_same_document(world, tmp_path):
+    browser = world.visit()
+    browser.runner.request.update(cdp={'session': str(tmp_path / 'dy-default.json')})
+    browser = world.visit()
+    await browser.get_user_info('MS4w')
+    await world.page.evaluate('load()')
+    first = await browser.get_user_aweme_posts('MS4w')
+    browser.runner.request.update(cursor='continuing')
+    calls = world.turns.copy()
+    assert await world.visit().get_user_aweme_posts('MS4w') == first
+    assert (await world.visit().get_user_aweme_posts('MS4w', '500'))['aweme_list'][0]['aweme_id'] == '20'
+    assert world.turns == calls
+    await world.page.reload()
+    assert not await world.visit().cache.read('posts')
+
+
+async def test_creator_pauses_if_user_takes_over_while_waiting(world, tmp_path, monkeypatch):
+    browser = world.visit()
+    browser.runner.request.update(cdp={'session': str(tmp_path / 'dy-default.json')})
+    monkeypatch.setattr('mediacrawler_cli.chrome.in_use', lambda state: True)
+    with pytest.raises(CreatorError) as error:
+        await world.visit().get_user_info('MS4w')
+    assert error.value.code == 'WINDOW_IN_USE' and not world.fake.requests
+
+
+@pytest.mark.parametrize('opened', ['100', '101'])
+async def test_work_card_returns_to_list_only_for_correct_video(world, tmp_path, opened):
+    browser = world.visit()
+    browser.runner.request.update(cdp={'session': str(tmp_path / 'dy-default.json')})
+    browser = world.visit()
+    await browser.get_home_feed()
+    row = {'aweme_id': '100', 'video': {'duration': 5000}, 'author': {'nickname': '甲'}}
+    await browser.cache.save('feed', {'items': [row]})
+    await world.page.evaluate("""id => {
+        const card = document.querySelector('.card')
+        card.classList.add('discover-video-card-item')
+        card.dataset.e2eVid = '100'
+        card.onclick = () => {
+            history.pushState({}, '', '?modal_id=' + id)
+            document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0" data-e2e="feed-active-video" data-e2e-vid="' + id + '"></div>')
+        }
+        document.onkeydown = e => { if (e.key === 'Escape') {
+            document.querySelector('[data-e2e=feed-active-video]').remove()
+            history.back()
+        }}
+    }""", opened)
+    browser = world.visit()
+    if opened == '100':
+        assert await browser.get_video_by_id('100') == row
+        assert world.page.url == douyin.HOME
+    else:
+        with pytest.raises(CreatorError) as error:
+            await browser.get_video_by_id('100')
+        assert error.value.code == 'PAGE_CHANGED' and world.page.url.endswith('modal_id=101')
+    assert not any(name == 'aweme/detail' for name, _ in world.fake.requests)
+
+
+async def test_scroll_stops_on_verification_before_next_wheel(world):
+    browser = world.visit()
+    await browser.get_home_feed()
+    await world.page.evaluate("""() => {
+      window.wheels = 0
+      addEventListener('wheel', () => {
+        if (!window.wheels++) document.body.insertAdjacentHTML('beforeend', '<div id=captcha_container>请完成安全验证</div>')
+      })
+    }""")
+    with pytest.raises(CreatorError) as error:
+        await browser.get_home_feed(2)
+    assert error.value.code == 'SEARCH_VERIFICATION_REQUIRED'
+    assert world.turns == ['feed', 'feed_page']
