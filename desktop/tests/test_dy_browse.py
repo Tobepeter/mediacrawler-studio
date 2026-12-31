@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from desktop import dy_browse
+from desktop.browse.douyin import search as dy_browse
+from desktop.browse.interaction import TextInput
 from desktop.browse.list_cache import ListCache
 from desktop.paging import CreatorError, decode_cursor
 
@@ -75,6 +76,8 @@ class FakePage:
                 return ''.join(page.typed)
 
         self.keyboard, self.hand, self.box = Keyboard(), Hand(), Box()
+        self.hand.page = self
+        self.text = TextInput(self.hand)
         self.cache = ListCache(self)
 
     async def evaluate(self, script):
@@ -115,7 +118,12 @@ class FakePage:
 def runner(page, limit=50, max_pages=1):
     events = []
     store = SimpleNamespace(ids=set(), limit=limit)
-    browser = SimpleNamespace(page=page, cache=page.cache, hand=page.hand, site=page, guard=page.check, check=page.check, missing=page.missing, step=page.step, look=page.looks.append)
+    def require_verification():
+        raise CreatorError('SEARCH_VERIFICATION_REQUIRED', '要求验证', retry_after=1800)
+
+    browser = SimpleNamespace(page=page, cache=page.cache, hand=page.hand, site=page, guard=page.check,
+                              require_verification=require_verification, check=page.check, missing=page.missing,
+                              step=page.step, look=page.looks.append)
     return SimpleNamespace(page=page, browser=browser, store=store, request={'max_pages': max_pages}, events=events,
                            emit=lambda kind, **detail: events.append((kind, detail)))
 
@@ -124,8 +132,6 @@ def runner(page, limit=50, max_pages=1):
 def quick(monkeypatch):
     real = asyncio.sleep
     monkeypatch.setattr(dy_browse.asyncio, 'sleep', lambda seconds: real(0))
-    monkeypatch.setattr(dy_browse, 'start_cooldown', lambda platform: 1800)
-    monkeypatch.setattr(dy_browse.random, 'uniform', lambda low, high: low / 50)
 
     class Visit:
         def __init__(self, *args):
@@ -253,8 +259,8 @@ def test_search_ignores_other_keywords_and_hosts():
 
 
 def test_comments_only_follow_contiguous_pages_and_deduplicate():
-    from desktop.browse.douyin import merge
-    from desktop.browse.site import Load
+    from desktop.browse.douyin.client import merge
+    from desktop.browse.interaction import Load
 
     def page(start, ids):
         return Load('comments', {'cursor': str(start)}, {'comments': [{'cid': i} for i in ids], 'cursor': start + 2, 'has_more': 1})

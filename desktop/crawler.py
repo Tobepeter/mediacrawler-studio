@@ -86,7 +86,7 @@ class DesktopCrawler:
             configure_cli(self.request["max_wait"], bool(self.request.get("no_throttle")), self.request.get("action_budget"), deadline=self.request.get("stop_at"))
         pace_client(self.client, self.platform, reporter(self.emit), self.request.get("waitLimit"), bool(self.request.get("background")))
         if self.request.get('browse') == 'human' and self.platform == 'dy':
-            # 看推荐、作品、评论、博主走页面；在页面里搜另有一套，见 dy_browse
+            # 看推荐、作品、评论、博主走页面；在页面里搜另有一套，见 browse/douyin/search.py
             from desktop.browse.douyin import DouyinBrowser
             self.browser = DouyinBrowser(self, self.client)
             self.client = self.browser

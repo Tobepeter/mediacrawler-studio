@@ -3,16 +3,13 @@
 照常经 desktop.pacing 排队；页面上弹出验证就停，窗口留在验证页。鼠标、滚动和验证检查用 desktop.browse 的那一套"""
 import asyncio
 import json
-import random
 from urllib.parse import parse_qs, unquote, urlparse
 
-from playwright.async_api import TimeoutError as PlaywrightTimeout
-
-from desktop.browse import look
-from desktop.browse.hand import CannotClick
-from desktop.browse.site import BOTTOM_WAIT, CannotScroll
-from desktop.pacing import acting, start_cooldown
+from desktop.pacing import acting
 from desktop.paging import CreatorError, decode_cursor, encode_cursor, invalid_cursor, is_index
+
+from ..interaction import BOTTOM_WAIT, CannotInput, CannotScroll, pause
+from . import look
 
 SEARCH_PATHS = ('/aweme/v1/web/general/search/stream/', '/aweme/v1/web/general/search/single/', '/aweme/v1/web/search/item/')
 FIRST_WAIT, BOX_WAIT = 20, 5000
@@ -74,7 +71,14 @@ class Responses:
 
     def __init__(self, page, query=None):
         self.page, self.queue = page, asyncio.Queue()
-        self.handler = lambda response: asyncio.ensure_future(self.take(response)) if is_search(response.url, query) else None
+        self.query, self.reading = query, set()
+        self.listener = self.handler
+
+    def handler(self, response):
+        if is_search(response.url, self.query):
+            task = asyncio.create_task(self.take(response))
+            self.reading.add(task)
+            task.add_done_callback(self.reading.discard)
 
     async def take(self, response):
         try:
@@ -86,11 +90,13 @@ class Responses:
             await self.queue.put(merge_pages(parts))
 
     def __enter__(self):
-        self.page.on('response', self.handler)
+        self.page.on('response', self.listener)
         return self
 
     def __exit__(self, *_):
-        self.page.remove_listener('response', self.handler)
+        self.page.remove_listener('response', self.listener)
+        for task in self.reading:
+            task.cancel()
 
     async def next(self, timeout):
         try:
@@ -105,46 +111,16 @@ class Responses:
         return pages
 
 
-async def pause(low, high):
-    await asyncio.sleep(random.uniform(low, high))
-
-
 async def type_query(browser, query):
-    """点搜索框、清掉旧词、一个字一个字打进去、回车；找不到搜索框就报页面不对，不跳网址"""
-    # 页面里可能留着看不见的旧搜索框
+    """页面可能同时保留隐藏的旧搜索框。"""
     box = browser.page.locator('[data-e2e="searchbar-input"]').filter(visible=True).first
     try:
-        await box.wait_for(state='visible', timeout=BOX_WAIT)
-        await browser.hand.click(box)
-    except CannotClick as error:
-        await browser.missing('搜索框', error)
-    except PlaywrightTimeout:
-        await browser.missing('搜索框', f'等了 {BOX_WAIT // 1000} 秒')
-
-    async def focused():
-        if not await box.evaluate('el => el === document.activeElement && !el.disabled && !el.readOnly', timeout=BOX_WAIT):
-            await browser.missing('搜索框', '输入焦点已改变，已停止输入')
-
-    try:
-        await pause(0.3, 0.9)
-        await focused()
-        previous = await box.input_value(timeout=BOX_WAIT)
-        if previous != query:
-            if previous:
-                await box.fill('', timeout=BOX_WAIT)
-            for char in query:
-                await focused()
-                await browser.page.keyboard.type(char, delay=random.randint(70, 180))
-                if char == ' ' or random.random() < 0.1:
-                    await pause(0.2, 0.7)
+        await browser.site.text.fill(box, query, sequential=True, timeout=BOX_WAIT)
         await pause(0.4, 1.2)
         await browser.guard()
-        await focused()
-        if await box.input_value(timeout=BOX_WAIT) != query:
-            await browser.missing('搜索框', '框里的内容与关键词不符，未提交')
-        await browser.page.keyboard.press('Enter')
-    except PlaywrightTimeout:
-        await browser.missing('搜索框', '输入时搜索框消失或无法编辑，未提交')
+        await browser.site.text.submit(box, query, timeout=BOX_WAIT)
+    except CannotInput as error:
+        await browser.missing('搜索框', error)
 
 
 async def scroll_for_more(browser, responses):
@@ -160,9 +136,7 @@ async def check_page(runner, response):
     """页面上弹出验证、或接口说要验证：进冷却、报验证，窗口留在验证页给人处理"""
     await runner.browser.check()
     if (response.get('search_nil_info') or {}).get('search_nil_type') == 'verify_check':
-        seconds = start_cooldown('dy')
-        runner.emit('log', level='warn', event='browse-verification', detail={'url': runner.page.url.split('?')[0]})
-        raise CreatorError('SEARCH_VERIFICATION_REQUIRED', f'抖音要求验证，访问暂停约 {-(-seconds // 60)} 分钟', retry_after=seconds)
+        runner.browser.require_verification()
     if response.get('status_code') == 8:
         raise CreatorError('AUTH_REQUIRED', '登录已失效，请重新扫码')
 

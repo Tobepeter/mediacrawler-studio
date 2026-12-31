@@ -1,4 +1,4 @@
-"""页面：收页面自己加载的数据，往下滑等下一页，发现验证就停；各平台共用"""
+"""页面：收页面自己加载的数据，往下滑等下一页；各平台共用"""
 import asyncio
 import random
 import time
@@ -8,15 +8,16 @@ from urllib.parse import parse_qsl, urlparse
 
 from playwright.async_api import Error as PlaywrightError
 
-from desktop.browse.hand import STILL
-from desktop.pacing import start_cooldown
-from desktop.paging import CreatorError
+from .dom import HIT_TEST
+from .hand import Hand, STILL
+from .text import TextInput
 
 # 鼠标所在的那个滚动区：滑到哪了、露出多高、一共多高
 POSITION = """([x, y]) => {
-  let area = document.elementFromPoint(x, y)
+""" + HIT_TEST + """
+  let area = hit
   const scrolls = e => e.scrollHeight > e.clientHeight + 40 && /auto|scroll/.test(getComputedStyle(e).overflowY)
-  while (area && !scrolls(area)) area = area.parentElement
+  while (area && !scrolls(area)) area = parent(area)
   area = area || document.scrollingElement
   return [area.scrollTop, area.clientHeight, area.scrollHeight].map(Math.round)
 }"""
@@ -41,23 +42,24 @@ def at_bottom(position):
     return top + view >= height - 8
 
 
-async def pause(low, high):
-    await asyncio.sleep(random.uniform(low, high))
-
-
 class Site:
-    def __init__(self, page, hand, kinds, note=lambda load: None, before_scroll=None):
+    def __init__(self, page, kinds=None, *, at=None, note=None, before_scroll=None):
         """kinds：数据种类到接口路径的映射，只收这些；note：每收到一份先过目一下"""
         self.note, self.before_scroll = note, before_scroll
-        self.page, self.hand, self.kinds = page, hand, kinds
+        self.page, self.kinds = page, kinds or {}
+        self.hand = Hand(page, at)
+        self.text = TextInput(self.hand)
         self.loads, self.reading, self.arrived = [], set(), asyncio.Event()
         self.counts = Counter()
-        page.on('response', self.receive)
+        self.listening = bool(self.kinds)
+        if self.listening:
+            page.on('response', self.receive)
 
     def close(self):
-        self.page.remove_listener('response', self.receive)
-        for task in self.reading:
-            task.cancel()
+        if self.listening:
+            self.page.remove_listener('response', self.receive)
+            self.listening = False
+        self.reset()
 
     def receive(self, response):
         url = urlparse(response.url)
@@ -76,7 +78,8 @@ class Site:
             return
         if isinstance(data, dict):
             load = Load(kind, query, data)
-            self.note(load)
+            if self.note:
+                self.note(load)
             self.loads.append(load)
             self.counts[kind] += 1
             self.arrived.set()
@@ -163,12 +166,3 @@ class Site:
         """打开这一页以来认出过哪些数据，出错时一看就知道是没收到还是没对上"""
         got = '、'.join(f'{kind} {count} 份' for kind, count in self.counts.items())
         return f'收到过 {got}' if got else '没收到任何认识的数据'
-
-    async def check(self, platform, name, emit):
-        """弹出验证就进冷却并停下，窗口留在验证页给人处理；滑块只由人过"""
-        from desktop.health import verification
-        if (await verification(self.page))['status'] != 'detected':
-            return
-        seconds = start_cooldown(platform)
-        emit('log', level='warn', event='browse-verification', detail={'url': self.page.url.split('?')[0]})
-        raise CreatorError('SEARCH_VERIFICATION_REQUIRED', f'{name}要求验证，访问暂停约 {-(-seconds // 60)} 分钟', retry_after=seconds)

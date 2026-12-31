@@ -2,20 +2,16 @@
 
 方法名、参数和返回值与接口客户端（media_platform.douyin.client）一致，上层的解析、游标和保存照用；
 区别是数据来自页面自己加载的响应，不另外发请求。所有动作先在 desktop.pacing 排队"""
-import asyncio
 import random
 import re
-import time
-from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlparse
 
-from desktop.browse import cards, look
-from desktop.browse.hand import CannotClick, Hand
-from desktop.browse.list_cache import ListCache
-from desktop.browse.site import BOTTOM_WAIT, CannotScroll, Site, pause
-from desktop.browse.stroll import Stroll
-from desktop.pacing import THROTTLE_CODES, has_spare_time, linger, reporter, visit
+from desktop.pacing import THROTTLE_CODES, has_spare_time
 from desktop.paging import CreatorError
+
+from ..client import BrowserClient
+from ..interaction import BOTTOM_WAIT, CannotClick, pause
+from . import cards, look
 
 HOME = 'https://www.douyin.com/jingxuan'
 WORK_ID = re.compile(r'(?:/video/|/note/|[?&]modal_id=)(\d+)')
@@ -68,23 +64,13 @@ def merge(load, rest, rows):
     return result
 
 
-class DouyinBrowser:
+class DouyinBrowser(BrowserClient):
     def __init__(self, runner, api):
-        self.runner, self.page = runner, runner.page
-        self.report, self.limit = reporter(runner.emit), runner.request.get('waitLimit')
-        self.hand = Hand(self.page, runner.request.get('mouse'))
         self.comments = {}  # 见过的评论，有的回复直接随评论给出
-        self.site = Site(self.page, self.hand, KINDS, self.note, self.check)
-        self.session = (runner.request.get('cdp') or {}).get('session')
-        self.cache = ListCache(self.page, self.session)
-        self.stroll = Stroll('dy')
-        self.look_until = runner.request.get('lookUntil') or 0  # 眼前这样东西看到几点
+        super().__init__(runner, 'dy', KINDS, note=self.note)
         self.opened, self.glanced = '', False
         for name in FROM_API:
             setattr(self, name, getattr(api, name))
-
-    def close(self):
-        self.site.close()
 
     def note(self, load):
         if load.kind == 'comments':
@@ -271,22 +257,6 @@ class DouyinBrowser:
             load = await self.scroll_on(paging, mine, name) or await self.missing(name, f'滑到底了，页面说还有，等了 {BOTTOM_WAIT} 秒没加载出来')
         return load
 
-    async def scroll_on(self, group, mine, name):
-        load = self.site.take(mine)
-        if load:
-            return load
-        async with self.step(group):
-            return await self.scroll(mine, name)
-
-    async def scroll(self, match, name):
-        try:
-            return await self.site.scroll(match)
-        except CannotScroll as error:
-            await self.missing(name, error)
-
-    async def expect(self, match, seconds, name):
-        return await self.site.wait(match, seconds) or await self.missing(name, f'等了 {seconds} 秒，{self.site.received()}')
-
     async def following(self, mine):
         """同一次滑动里紧跟着加载出来的几页"""
         await pause(0.8, 1.6)
@@ -310,38 +280,12 @@ class DouyinBrowser:
             if error.code not in THROTTLE_CODES:
                 raise
 
-    @asynccontextmanager
-    async def step(self, group, limit=None):
-        """一个访问动作：看完手上的、确认还没逛太久，再排队去做；做完看一眼有没有弹验证"""
-        self.stroll.check()
-        await self.check()
-        await linger('dy', self.look_until, self.report)
-        async with visit('dy', group, self.report, self.limit if limit is None else limit):
-            await self.guard()
-            self.stroll.turn()
-            yield
-            await self.check()
-
-    def look(self, seconds):
-        self.look_until = max(self.look_until, time.time() + seconds)
-
-    async def guard(self):
-        """排队、等待期间人可能接手，或页面可能已经弹出验证"""
-        await self.check()
-        if self.session:
-            from mediacrawler_cli import chrome
-            if await asyncio.to_thread(chrome.in_use, chrome.read(self.session)):
-                raise CreatorError('WINDOW_IN_USE', '你正在使用采集窗口，已暂停操作', retry_after=chrome.USING_SECONDS)
-
-    async def check(self):
-        await self.site.check('dy', '抖音', self.runner.emit)
-
     async def missing(self, name, why):
         """该有的数据没出来：先看是不是弹了验证，不是就如实说卡在哪，不退回接口"""
         await self.check()
         if self.site.take(gone):
             raise CreatorError('NOT_FOUND', '这条作品不存在、已删除或不可见')
-        raise CreatorError('PAGE_CHANGED', f'抖音页面没有加载出{name}（{why}），可以稍后再试；急用可以加 --browse api')
+        raise self.page_error(name, why)
 
     async def open(self, url):
         self.comments.clear()

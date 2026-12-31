@@ -622,9 +622,9 @@ def test_skill_install_leaves_someone_elses_skill_alone(tmp_path, monkeypatch):
 
 def test_unexpected_error_says_where_without_leaking_its_text():
     from mediacrawler_cli.worker import place_of
-    from desktop.browse import look
+    from desktop.browse.douyin import look
     try:
         look.work({'images': 5})
     except TypeError as error:
-        assert place_of(error).startswith('程序没料到的错误：TypeError，在 desktop/browse/look.py:')
+        assert place_of(error).startswith('程序没料到的错误：TypeError，在 desktop/browse/douyin/look.py:')
     assert place_of(ValueError('https://x?token=1')) == '程序没料到的错误：ValueError'

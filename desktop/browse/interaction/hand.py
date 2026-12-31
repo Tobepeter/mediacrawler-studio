@@ -4,26 +4,32 @@ import math
 import random
 import time
 
-from desktop.browse.motion import plan
+from .dom import HIT_TEST
+from .motion import plan
 
 # 按下前看清鼠标底下是什么：被别的层盖住，或落在会改动账号的按钮上，都不按
 UNDER = """(el, [x, y, cover]) => {
-  const hit = document.elementFromPoint(x, y)
-  if (!hit || !el.contains(hit)) return '被盖住了'
-  if (cover) {
-    const link = hit.closest('a')
-    if (hit.closest('button, [role="button"], input, [contenteditable="true"]') ||
-        (link && (link !== el || (link.target && link.target !== '_self')))) return '封面上有其他操作'
-  }
-  for (let node = hit; node; node = node.parentElement) {
+""" + HIT_TEST + """
+  let inside = false
+  for (let node = hit; node; node = parent(node)) {
+    if (node === el) inside = true
+    if (cover && (node.matches('button, [role="button"], input, [contenteditable="true"]') ||
+        (node.matches('a') && (node !== el || (node.target && node.target !== '_self'))))) return '封面上有其他操作'
+
     const mark = node.dataset.e2e || ''
     if (/follow|digg|like|collect|share/.test(mark)) return '会改动账号：' + mark
-    if (node.matches('[disabled], [aria-disabled="true"], [inert]')) return '不可操作'
+    if (node.matches(':disabled, [aria-disabled="true" i], [inert]')) return '不可操作'
+    // 有的导航链接使用 disabled="0" 表示可用，原生表单控件则只要带该属性就禁用
+    if (node.hasAttribute('disabled') && !node.matches('a[href][disabled="0"]')) return '不可操作'
   }
-  return ''
+  return inside ? '' : '被盖住了'
 }"""
 
 STILL = 4  # 连着几下没进展，才算滑不动
+
+
+async def pause(low, high):
+    await asyncio.sleep(random.uniform(low, high))
 
 
 class CannotClick(Exception):
@@ -93,8 +99,10 @@ class Hand:
         if problem:
             raise CannotClick(problem)
         await self.page.mouse.down()
-        await asyncio.sleep(random.uniform(0.05, 0.12))
-        await self.page.mouse.up()
+        try:
+            await asyncio.sleep(random.uniform(0.05, 0.12))
+        finally:
+            await self.page.mouse.up()
 
     @staticmethod
     def spot(start, size):

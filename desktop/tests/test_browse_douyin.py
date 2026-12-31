@@ -1,4 +1,5 @@
 """用真的 Chromium 打开假的抖音页面：页面自己请求数据，动作只负责滑和点"""
+import asyncio
 import json
 import time
 from types import SimpleNamespace
@@ -8,10 +9,12 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from desktop import pacing
-from desktop.browse import douyin, hand, site
+from desktop.browse import client
+from desktop.browse.douyin import client as douyin
+from desktop.browse.interaction import hand
 from desktop.browse.douyin import DouyinBrowser
-from desktop.browse.hand import CannotClick
-from desktop.browse.motion import plan
+from desktop.browse.interaction import CannotClick
+from desktop.browse.interaction.motion import plan
 from desktop.browse.stroll import Stroll
 from desktop.paging import CreatorError
 from mediacrawler_cli.browser import options
@@ -118,14 +121,13 @@ async def world(tmp_path, monkeypatch):
     # 排队间隔单独测过，这里只看动作
     turns = []
     monkeypatch.setattr(pacing, 'take_turn', lambda platform, group, *args, **kwargs: turns.append(group) or 0)
-    quick = lambda low, high: site.asyncio.sleep(0.15)
-    monkeypatch.setattr(site, 'pause', quick)
+    quick = lambda low, high: asyncio.sleep(0.15)
     monkeypatch.setattr(douyin, 'pause', quick)
     # 停留多久单独测过；需要时用例自己改
     for name in ('work', 'comments', 'cards'):
         monkeypatch.setattr(douyin.look, name, lambda value: 0)
     # 手上的动作照做，只是快十倍
-    monkeypatch.setattr(hand, 'asyncio', SimpleNamespace(sleep=lambda seconds: site.asyncio.sleep(seconds / 10)))
+    monkeypatch.setattr(hand, 'asyncio', SimpleNamespace(sleep=lambda seconds: asyncio.sleep(seconds / 10)))
     monkeypatch.setattr(douyin, 'GLANCE_CHANCE', 0)
     fake = Douyin()
     async with async_playwright() as playwright:
@@ -280,7 +282,7 @@ async def test_next_action_waits_until_the_work_is_watched(world, monkeypatch):
 
     async def linger(platform, until, report=None):
         waits.append(round(until - time.time()))
-    monkeypatch.setattr(douyin, 'linger', linger)
+    monkeypatch.setattr(client, 'linger', linger)
     monkeypatch.setattr(douyin.look, 'work', lambda detail: 20)
     browser = world.visit()
     await browser.get_video_by_id('77')
@@ -369,7 +371,7 @@ async def test_new_connection_puts_the_mouse_where_it_was_left(world):
 
 
 async def test_search_moves_to_the_box_and_replaces_the_old_word(world, monkeypatch):
-    from desktop import dy_browse
+    from desktop.browse.douyin import search as dy_browse
     monkeypatch.setattr(dy_browse, 'pause', douyin.pause)
     browser = world.visit()
     await browser.get_home_feed()
@@ -430,7 +432,7 @@ async def test_crawler_swaps_in_the_browser_only_when_asked(monkeypatch, browse,
 
 
 async def test_search_never_submits_after_focus_or_value_change(world, monkeypatch):
-    from desktop import dy_browse
+    from desktop.browse.douyin import search as dy_browse
     monkeypatch.setattr(dy_browse, 'pause', douyin.pause)
     browser = world.visit()
     await browser.get_home_feed()

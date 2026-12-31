@@ -5,7 +5,8 @@ import time
 import pytest
 
 from desktop import pacing
-from desktop.browse import look, stroll
+from desktop.browse import stroll
+from desktop.browse.douyin import look
 from desktop.browse.stroll import Stroll
 from desktop.paging import CreatorError
 

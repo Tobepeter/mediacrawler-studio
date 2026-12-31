@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
-from desktop.browse.hand import CannotClick
+from ..interaction import CannotClick
 from desktop.paging import CreatorError
 
 # 锁定明确指向作品的封面，排除直播、作者链接和会开新标签的链接
