@@ -15,7 +15,7 @@ from desktop.paging import CreatorError
 from mediacrawler_cli.browser import options
 
 PAGE = '''<!doctype html><meta charset="utf-8"><style>
-body{margin:0;height:100vh;overflow:hidden} .area{height:100vh;overflow-y:auto;margin-left:160px} nav{position:fixed;left:0;top:0;width:160px;height:100vh} .card{min-height:220px;border:1px solid #ddd}
+body{margin:0;height:100vh;overflow:hidden} .area{height:100vh;overflow-y:auto;margin-left:160px} button{display:block} .line{display:inline-block;width:90px;height:14px} nav{position:fixed;left:0;top:0;width:160px;height:100vh} .card{min-height:220px;border:1px solid #ddd}
 #captcha_container{position:fixed;inset:0;background:#fff}</style><nav></nav><div class="area"><div id="list"></div></div><script>
 const area = document.querySelector('.area'), list = document.querySelector('#list')
 const get = (path, query, method) => fetch('/aweme/' + path + '/?' + new URLSearchParams(query), {method}).then(r => r.json())
@@ -29,21 +29,22 @@ async function load() {
   if (kind === 'video' || kind === 'note') {
     data = await get('v1/web/comment/list', {aweme_id: id, cursor: next})
     for (const c of data.comments) {
-      const e = card(`<div id="tooltip_${c.cid}">${c.text}</div><i data-e2e="comment-digg">赞</i>` + (c.replies ? '<button class="comment-reply-expand-btn">展开</button>' : ''))
+      const e = card(`<div id="tooltip_${c.cid}">${c.text}</div><i data-e2e="comment-digg">赞</i>` + (c.replies ? `<button class="comment-reply-expand-btn"><i class="line"></i><span>展开${c.replies}条回复</span></button>` : '')
+        + (c.reply_comment || []).map(x => `<div data-e2e="comment-item"><div id="tooltip_${x.cid}">回复</div></div>`).join(''))
       e.dataset.e2e = 'comment-item'
       let at = 0
       const expand = async event => {
-        const button = event.target, r = await get('v1/web/comment/list/reply', {item_id: id, comment_id: c.cid, cursor: at})
+        const button = event.target.closest('button'), r = await get('v1/web/comment/list/reply', {item_id: id, comment_id: c.cid, cursor: at})
         at = r.cursor
         r.comments.forEach(x => e.insertAdjacentHTML('beforeend', `<div data-e2e="comment-item"><div id="tooltip_${x.cid}">回复</div></div>`))
         button.remove()
         // 和真实页面一样：点过一次后换成另一种按钮，旁边还有“收起”
         if (r.has_more && !window.stuck) {
-          e.insertAdjacentHTML('beforeend', '<button class="more"><span>展开更多</span></button><button>收起</button>')
-          e.querySelector('.more').addEventListener('click', event => expand({target: event.currentTarget}))
+          e.insertAdjacentHTML('beforeend', '<button class="more"><i class="line"></i><span>展开更多</span></button><button>收起</button>')
+          e.querySelector('.more span').addEventListener('click', expand)
         }
       }
-      e.querySelector('button')?.addEventListener('click', expand)
+      e.querySelector('button span')?.addEventListener('click', expand)
     }
     next = data.cursor
   } else if (kind === 'user') {
@@ -73,12 +74,15 @@ class Douyin:
     def answer(self, path, query):
         cursor = int(query.get('cursor') or query.get('max_cursor') or 0)
         if path.endswith('/comment/list'):
-            rows = [{'cid': str(100 + i), 'text': f'评论{i}', 'replies': 5 if i == 12 else 0} for i in range(cursor, min(cursor + 5, 23))]
+            rows = [{'cid': str(100 + i), 'text': f'评论{i}', 'replies': 5 if i == 12 else 0,
+                     'reply_comment_total': {12: 5, 3: 1}.get(i, 0), 'reply_comment': [{'cid': '800'}] if i == 3 else None} for i in range(cursor, min(cursor + 5, 23))]
             return {'comments': rows, 'cursor': cursor + 5, 'has_more': int(cursor + 5 < 23), 'status_code': 0}
         if path.endswith('/comment/list/reply'):
             return {'comments': [{'cid': str(900 + i)} for i in range(cursor, min(cursor + 3, 5))], 'cursor': cursor + 3, 'has_more': int(cursor + 3 < 5)}
         if path.endswith('/aweme/detail'):
-            return {'aweme_detail': None if query['aweme_id'] == '404' else {'aweme_id': query['aweme_id'], 'desc': '标题'}}
+            if query['aweme_id'] == '404':
+                return {'aweme_detail': None, 'filter_detail': {'filter_reason': 'core_dep'}}
+            return {'aweme_detail': {'aweme_id': query['aweme_id'], 'desc': '标题'}}
         if path.endswith('/profile/other'):
             return {'user': {'nickname': '小狗', 'sec_uid': query['sec_user_id']}, 'status_code': 0}
         if path.endswith('/aweme/post'):
@@ -164,6 +168,12 @@ async def test_replies_expand_the_right_comment_and_continue(world):
     again = await world.visit().get_sub_comments('77', '112')
     assert [c['cid'] for c in again['comments']] == ['900', '901', '902']
     assert (await world.visit().get_sub_comments('77', '101'))['comments'] == []
+
+
+async def test_replies_shown_without_a_button_are_kept(world):
+    await world.visit().get_aweme_comments('77')
+    page = await world.visit().get_sub_comments('77', '103')
+    assert [c['cid'] for c in page['comments']] == ['800'] and not page['has_more']
 
 
 async def test_missing_reply_button_is_not_reported_as_the_end(world):

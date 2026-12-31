@@ -310,6 +310,9 @@ class DesktopCrawler:
             async def remember(aweme_id, semaphore):
                 # 上游只入库不返回原始数据，留一份给媒体补全，不重复请求详情
                 raw = await fetch(aweme_id, semaphore)
+                if raw == {}:
+                    # 空的不能往下传，上游会存成一条没有内容的作品
+                    raise CreatorError('NOT_FOUND', '这条作品不存在、已删除或不可见')
                 if raw:
                     self.dy_details[f"dy:{aweme_id}"] = raw
                 return raw

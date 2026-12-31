@@ -223,7 +223,7 @@ from mediacrawler_cli import __main__ as cli
 original = subprocess.Popen
 runtime.subprocess.Popen = lambda command, **kwargs: original([sys.executable, {str(source)!r}, command[-1]], **kwargs)
 runtime.chrome.enabled = lambda request: False
-cli.app(['search', '--platform', 'dy', '--query', 'x', '--data-dir', {str(tmp_path / 'data')!r}])
+cli.app(['search', '--platform', 'dy', '--query', 'x', '--max-wait', '300', '--data-dir', {str(tmp_path / 'data')!r}])
 '''
     root = Path(__file__).resolve().parents[2]
     process = subprocess.Popen([sys.executable, '-c', code], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

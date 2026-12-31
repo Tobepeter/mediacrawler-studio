@@ -31,8 +31,9 @@ async def pause(low, high):
 
 
 class Site:
-    def __init__(self, page, hand, kinds):
-        """kinds：数据种类到接口路径的映射，只收这些"""
+    def __init__(self, page, hand, kinds, note=lambda load: None):
+        """kinds：数据种类到接口路径的映射，只收这些；note：每收到一份先过目一下"""
+        self.note = note
         self.page, self.hand, self.kinds = page, hand, kinds
         self.loads, self.reading, self.arrived = [], set(), asyncio.Event()
         page.on('response', self.receive)
@@ -58,7 +59,9 @@ class Site:
             # 页面已经跳走，或返回的不是数据
             return
         if isinstance(data, dict):
-            self.loads.append(Load(kind, query, data))
+            load = Load(kind, query, data)
+            self.note(load)
+            self.loads.append(load)
             self.arrived.set()
 
     def take(self, match):

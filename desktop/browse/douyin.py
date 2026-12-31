@@ -14,7 +14,7 @@ from desktop.paging import CreatorError
 
 HOME = 'https://www.douyin.com/jingxuan'
 WORK_ID = re.compile(r'(?:/video/|/note/|[?&]modal_id=)(\d+)')
-EXPAND_MORE = re.compile(r'^\s*展开更多\s*$')
+EXPAND = re.compile(r'^\s*展开\s*(更多|\d+\s*条回复)\s*$')
 KINDS = {
     'feed': '/web/module/feed',
     'detail': '/web/aweme/detail',
@@ -29,6 +29,11 @@ FROM_API = ('search_info_by_keyword', 'resolve_short_url', 'update_cookies', 'po
 GLANCE_CHANCE = 0.35
 
 
+def gone(load):
+    """页面明说这条作品没有了：不存在、已删除或不可见"""
+    return load.kind == 'detail' and not load.data.get('aweme_detail') and bool((load.data.get('filter_detail') or {}).get('filter_reason'))
+
+
 def merge(load, rest, rows):
     """一次滑动常常连着加载几页，合成一页交出去，不丢"""
     pages = [load, *rest]
@@ -41,13 +46,18 @@ class DouyinBrowser:
         self.runner, self.page = runner, runner.page
         self.report, self.limit = reporter(runner.emit), runner.request.get('waitLimit')
         self.hand = Hand(self.page, runner.request.get('mouse'))
-        self.site = Site(self.page, self.hand, KINDS)
+        self.comments = {}  # 见过的评论，有的回复直接随评论给出
+        self.site = Site(self.page, self.hand, KINDS, self.note)
         self.opened, self.glanced = '', False
         for name in FROM_API:
             setattr(self, name, getattr(api, name))
 
     def close(self):
         self.site.close()
+
+    def note(self, load):
+        if load.kind == 'comments':
+            self.comments.update({str(row.get('cid')): row for row in load.data.get('comments') or []})
 
     # 推荐
 
@@ -71,11 +81,14 @@ class DouyinBrowser:
         mine = lambda load: load.kind == 'detail' and load.query.get('aweme_id') == aweme_id
         async with self.step('detail'):
             await self.open(self.work_url(aweme_id))
-            load = await self.site.wait(lambda load: mine(load) and load.data.get('aweme_detail'), 15)
-            if load:
-                return load.data['aweme_detail']
-            # 平台答复了但没有内容：作品已删除或不可见
-            return {} if self.site.take(mine) else await self.missing('作品')
+            found = lambda load: mine(load) and load.data.get('aweme_detail')
+            load = await self.site.wait(lambda load: found(load) or mine(load) and gone(load), 15)
+            if load and gone(load):
+                # 页面会重复请求几次，再等等有没有带内容的
+                load = await self.site.wait(found, 3)
+                if not load:
+                    return {}
+            return load.data['aweme_detail'] if load else await self.missing('作品')
 
     async def record(self, url):
         """只看评论时不用取详情，认出是哪条作品就够"""
@@ -98,8 +111,8 @@ class DouyinBrowser:
         url, wanted = self.work_url(aweme_id), str(cursor or 0)
         mine = lambda load: load.kind == 'replies' and load.query.get('comment_id') == str(comment_id)
         item = self.page.locator('[data-e2e="comment-item"]').filter(has=self.page.locator(f'#tooltip_{comment_id}')).first
-        # 第一次是“展开 N 条回复”，点过之后换成另一个“展开更多”
-        more = item.locator('.comment-reply-expand-btn').or_(item.locator('button').filter(has_text=EXPAND_MORE)).last
+        # 按钮左边有段横线，点上去没反应，所以只认文字；点过一次后文字从“展开 N 条回复”变成“展开更多”
+        more = item.locator('button').get_by_text(EXPAND).last
         load = None
         # 页面已经停在这条作品上就接着用，找不到要的那段再重新打开一次
         for reuse in (True, False) if self.at(url) else (False,):
@@ -109,6 +122,11 @@ class DouyinBrowser:
                     await self.site.wait(lambda load: load.kind == 'comments', 12) or await self.missing('评论')
             if not await self.find(item):
                 raise CreatorError('NOT_FOUND', '没有滑到这条评论，可能已删除或排得太靠后')
+            row = self.comments.get(str(comment_id), {})
+            total, shown = row.get('reply_comment_total') or 0, row.get('reply_comment') or []
+            if wanted == '0' and shown and len(shown) >= total:
+                # 回复都直接显示在评论下面，没有按钮可点
+                return {'comments': shown, 'has_more': 0, 'cursor': len(shown)}
             while await more.count():
                 async with self.step('comment'):
                     load = await self.expand(more, mine)
@@ -116,9 +134,11 @@ class DouyinBrowser:
                     return merge(load, [], 'comments')
                 if not load.data.get('has_more'):
                     break
-        if load and load.data.get('has_more'):
+        if load and not load.data.get('has_more'):
+            raise CreatorError('INVALID_CURSOR', '页面里找不到上次的位置，请从第一页重新开始')
+        if load or total:
             # 还有没展开的却找不到按钮，不能当成已经到底
-            return await self.missing('更多回复')
+            return await self.missing('回复')
         return {'comments': [], 'has_more': 0, 'cursor': cursor}
 
     async def find(self, item, pages=12):
@@ -226,6 +246,8 @@ class DouyinBrowser:
     async def missing(self, name):
         """该有的数据没出来：先看是不是弹了验证，不是就如实说页面不对，不退回接口"""
         await self.check()
+        if self.site.take(gone):
+            raise CreatorError('NOT_FOUND', '这条作品不存在、已删除或不可见')
         raise CreatorError('PAGE_CHANGED', f'抖音页面没有加载出{name}，可以稍后再试；急用可以加 --browse api')
 
     async def open(self, url):
