@@ -607,11 +607,16 @@ def archive(state, topic, keyword, record, relevance, source='search', full=Fals
         meta['score'] = max(meta.get('score') or 0, relevance)
         meta.setdefault('keyword', keyword)
         if not full:
+            if not meta.get('detail') and record.get('url'):
+                meta.update(url=record['url'], last_seen=now())
             return meta, False
         saved = merge(load_record(meta) or {}, record)
     if full:
         # 拿到完整详情：之前因为缺字幕、缺媒体失败的整理重新排队
-        meta.update(detail=True, tries=0, next_try=0, title=saved.get('title') or meta['title'], author=saved.get('author') or meta['author'])
+        meta.update(detail=True, tries=0, next_try=0, title=saved.get('title') or meta['title'], author=saved.get('author') or meta['author'],
+                    type=saved.get('contentType') or meta['type'], url=saved.get('url') or meta['url'])
+        meta.pop('detail_failures', None)
+        meta.pop('detail_retry_at', None)
     folder.mkdir(parents=True, exist_ok=True)
     save_json(folder / 'item.json', saved)
     write_body(folder, saved, meta)
@@ -839,17 +844,36 @@ def adjust_budget(info):
         log('budget-up', budget_before=before, budget_after=info['budget'], days=[str(day) for day in qualified])
 
 
+def detail_due(meta):
+    return (not meta.get('detail') and meta.get('detail_failures', 0) < MAX_TRIES
+            and meta.get('detail_retry_at', 0) <= now() and meta.get('tries', 0) < MAX_TRIES and meta.get('next_try', 0) <= now())
+
+
+def detail_result(session, identity, stdout, stop):
+    """详情只接收目标作品。预算、验证或登录中断不扣单条重试次数。"""
+    for row in parse_lines(stdout):
+        if isinstance(row, dict) and row.get('id') == identity and not row.get('code'):
+            return row
+    if not stop:
+        meta = session.state['items'][identity]
+        attempts = meta.get('detail_failures', 0) + 1
+        meta.update(detail_failures=attempts, detail_retry_at=now() + RETRY_DELAYS[min(attempts, len(RETRY_DELAYS)) - 1])
+        log('detail-missing', platform=session.platform, session=session.id, id=identity, attempts=attempts)
+    return None
+
+
 def open_item(session, topic, keyword, record, relevance, cap=None):
     """点开一条：取详情（正文、字幕、媒体地址）并入材料，停一会儿，三成概率再翻一页评论"""
     pause(short=True)
     before = session.used
     stdout, stop = session.call(['collect', '--platform', session.platform, '--url', record['url'], '--format', 'json'], 600,
                                 cap=cap, rows_from=parse_lines)
-    rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id') and not row.get('code')]
-    # 被叫停时拿到的可能是没补全的详情：先存下，但不当完整，之后还能再点开
-    meta, _ = archive(session.state, topic, keyword, rows[0] if rows else record, relevance, full=bool(rows) and not stop)
+    detail = detail_result(session, record['id'], stdout, stop)
     if stop:
         raise stop
+    if not detail:
+        return
+    meta, _ = archive(session.state, topic, keyword, detail, relevance, full=True)
     watch()
     if random.random() < READ_COMMENTS:
         pause(short=True)
@@ -867,7 +891,7 @@ def open_item(session, topic, keyword, record, relevance, cap=None):
 def maybe_open(session, topic, keyword, scored, cap=None):
     """从这一页里挑几条点开：只挑够相关、还没拿到完整详情的"""
     candidates = [(value, record) for value, record in scored
-                  if value >= OPEN and record.get('url') and not session.state['items'].get(record['id'], {}).get('detail')]
+                  if value >= OPEN and record.get('url') and detail_due(session.state['items'][record['id']])]
     for value, record in pick_weighted(candidates, random.choices(*OPEN_PER_PAGE)[0]):
         before = session.used
         try:
@@ -960,23 +984,48 @@ def has_input(record):
     return (record.get('subtitles') or {}).get('status') == 'available'
 
 
-def refresh(session):
-    """缺媒体的视频先重新点开补全再转写：还没拿到完整详情（或转写报过媒体不可用）、够相关的，每轮最多两条，照常计预算"""
-    picks = [meta for meta in session.state['items'].values()
-             if meta['platform'] == session.platform and meta.get('type') == 'video' and not meta.get('transcript')
-             and not meta.get('detail') and (meta.get('score') or 0) >= OPEN and meta.get('url') and meta.get('topics')
-             and meta.get('tries', 0) < MAX_TRIES and meta.get('next_try', 0) <= now()]
-    for meta in sorted(picks, key=lambda m: -(m.get('score') or 0))[:REFRESH_PER_SESSION]:
-        record = load_record(meta) or {}
-        if has_input(record):
+def refresh_candidates(session):
+    """小红书优先给缺正文的图文一个位置。两类共用每轮上限，同分先看最近收的。"""
+    picks = [(rid, meta) for rid, meta in session.state['items'].items()
+             if meta['platform'] == session.platform and detail_due(meta) and meta.get('url') and meta.get('topics')
+             and (meta.get('score') or 0) >= OPEN and (
+                 (meta.get('type') == 'video' and not meta.get('transcript')) or
+                 (session.platform == 'xhs' and meta.get('type') in ('note', 'normal')))]
+    # 优先用近一天见过的链接。两类都有待补时各取一条，只有一类时用剩余名额。
+    start = now()
+
+    def priority(pair):
+        meta = pair[1]
+        seen = meta.get('last_seen', meta.get('collected_at', 0))
+        return seen > start - DAY, meta['score'], seen
+
+    notes, videos = [], []
+    for rid, meta in sorted(picks, key=priority, reverse=True):
+        group = videos if meta['type'] == 'video' else notes
+        if len(group) >= REFRESH_PER_SESSION:
             continue
+        record = load_record(meta)
+        if not record or record.get('id') != rid:
+            continue
+        if group is videos:
+            if not has_input(record):
+                videos.append((rid, meta))
+        elif not (record.get('text') or '').strip():
+            notes.append((rid, meta))
+    return (notes[:1] + videos + notes[1:])[:REFRESH_PER_SESSION]
+
+
+def refresh(session):
+    for rid, meta in refresh_candidates(session):
+        if session.left() < 1 or now() >= session.stop_at:
+            break
         pause(short=True)
         stdout, stop = session.call(['collect', '--platform', session.platform, '--url', meta['url'], '--format', 'json'], 600,
                                     rows_from=parse_lines)
-        rows = [row for row in parse_lines(stdout) if isinstance(row, dict) and row.get('id') == record.get('id') and not row.get('code')]
-        if rows:
-            archive(session.state, {'name': meta['topics'][0]}, meta.get('keyword') or '', rows[0], meta.get('score') or OPEN, full=not stop)
-        log('refresh', platform=session.platform, session=session.id, id=record.get('id'), ok=bool(rows))
+        detail = detail_result(session, rid, stdout, stop)
+        if detail and not stop:
+            archive(session.state, {'name': meta['topics'][0]}, meta.get('keyword') or '', detail, meta['score'], full=True)
+        log('refresh', platform=session.platform, session=session.id, id=rid, ok=bool(detail and not stop), reason=str(stop or ''))
         if stop:
             raise stop
 
@@ -993,8 +1042,12 @@ def process(session):
     for rid, meta in sorted(items, key=lambda pair: -(pair[1].get('score') or 0)):
         if len(videos) >= PROCESS_PER_SESSION and len(galleries) >= PROCESS_PER_SESSION:
             break
+        if meta.get('transcript') or meta.get('ocr'):
+            continue
+        if session.platform == 'xhs' and meta.get('type') in ('note', 'normal') and not meta.get('detail'):
+            continue  # 卡片只有封面，不能据此判断整篇图文是否需要 OCR
         record = load_record(meta)
-        if not record:
+        if not record or record.get('id') != rid:
             continue
         if record.get('contentType') == 'video' and not meta.get('transcript') and len(videos) < PROCESS_PER_SESSION:
             if has_input(record):
@@ -1175,6 +1228,8 @@ def schedule_next(info, config):
             end += timedelta(days=1)
         moment = end + timedelta(minutes=random.uniform(5, 50))
     info['next_run_at'] = max(moment.timestamp(), info['paused_until'])
+    if info['calibration_left'] is not None and info['calibration_left'] < BUDGET_MIN:
+        info['next_run_at'] = max(info['next_run_at'], info['calibration_until'] or 0)
 
 
 def run_due(state, config, only=None, manual=False):
@@ -1251,7 +1306,8 @@ def clue_rows():
             broken_lines += 1
             continue
         hour = '凌晨' if moment.hour < 7 else '上午' if moment.hour < 12 else '下午' if moment.hour < 18 else '晚上'
-        row = table.setdefault(event.get('platform'), {}).setdefault((event.get('action') or '?', hour), {})
+        route = {'human': '页面', 'api': '接口'}.get(event.get('browse'), '未记录')
+        row = table.setdefault(event.get('platform'), {}).setdefault((event.get('action') or '?', route, hour), {})
         key = outcome(event.get('code'))
         row[key] = row.get(key, 0) + 1
     return table, broken_lines, legacy
@@ -1260,13 +1316,20 @@ def clue_rows():
 def write_reports(state, config):
     items = state['items']
     day = now() - DAY
-    lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 已跑 {state["batches"]} 轮 · 最近的一轮约 {stamp(state.get("next_run_at"))}', '',
+    results = []
+    lines = ['# 定时检索汇总', '', f'更新：{stamp()} · 累计调度 {state["batches"]} 次 · 下次计划约 {stamp(state.get("next_run_at"))}', '',
              '| 平台 | 每轮预算 | 近 24 小时动作 | 累计材料 | 近 24 小时新增 | 下一轮 | 状态 |', '| --- | --- | --- | --- | --- | --- | --- |']
     for platform in config.get('platforms', []):
         if platform not in NAMES:
             continue
         info = platform_state(state, platform)
-        recent = sum(1 for meta in items.values() if meta['platform'] == platform and meta['collected_at'] > day)
+        materials = [meta for meta in items.values() if meta['platform'] == platform]
+        recent = sum(meta['collected_at'] > day for meta in materials)
+        details, transcripts, ocr = (sum(bool(meta.get(k)) for meta in materials) for k in ('detail', 'transcript', 'ocr'))
+        last = info['sessions'][-1] if info['sessions'] else None
+        summary = (f"{stamp(last['t'])} · 新增 {last.get('new_relevant', 0)} · 整理 {last.get('processed', 0)} · "
+                   f"{last.get('reason') or '完成'}") if last else '尚无记录'
+        results.append(f'| {NAMES[platform]} | {len(materials)} | {details} | {transcripts} | {ocr} | {summary} |')
         if info['auth_lost']:
             status = '登录失效，要重新扫码'
         elif now() < info['paused_until']:
@@ -1278,15 +1341,18 @@ def write_reports(state, config):
         top = '（到顶）' if info['budget'] >= BUDGET_MAX else ''
         if ceiling_active(info):
             top = f'（{stamp(info["ceiling_until"])} 前最多 {info["ceiling"]}）'
-        lines.append(f'| {NAMES[platform]} | {info["budget"]} U{top} | {used_today(info)} / {DAY_MAX} | {info["collected"]} | {recent} | {stamp(info["next_run_at"])} | {status} |')
-    lines += ['', 'U 是访问动作：经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1；下载图片视频走 CDN，不算', '', '## 题目', '']
+        lines.append(f'| {NAMES[platform]} | {info["budget"]} U{top} | {used_today(info)} / {DAY_MAX} | {len(materials)} | {recent} | {stamp(info["next_run_at"])} | {status} |')
+    lines += ['', 'U 是访问动作：经节流放行的一次打开首页、搜索页、详情、评论页、推荐页各记 1；下载图片视频走 CDN，不算', '',
+              '## 归档与整理', '', '| 平台 | 归档 | 已取详情 | 文字稿 | 图中文字 | 最近一轮 |',
+              '| --- | --- | --- | --- | --- | --- |', *results, '',
+              '归档包含列表卡片。同一条作品可同时有详情和文字稿，各列不能相加。', '', '## 题目', '']
     for topic in config.get('topics', []):
         count = sum(1 for meta in items.values() if topic['name'] in meta.get('topics', []))
         words = bank(state, topic)
         grown = sum(1 for e in words.values() if e['source'] != 'seed')
         fresh = sum(1 for e in words.values() if not e['last'])
         lines.append(f'- [{topic["name"]}]({safe_name(topic["name"], 40)}/索引.md)：{count} 条 · 词库 {len(words)} 个（长出来的 {grown}，还没搜过的 {fresh}）')
-    lines += ['', '## 需要留意的事', '']
+    lines += ['', '## 最近的异常记录（含已恢复）', '']
     incidents = state['incidents'][-10:]
     lines += [f'- {stamp(i["time"])} {NAMES.get(i["platform"], i["platform"])}：{i["code"]}' for i in reversed(incidents)] or ['- 暂时没有']
     table, broken_lines, legacy = clue_rows()
@@ -1295,9 +1361,9 @@ def write_reports(state, config):
         rows = table.get(platform) or {}
         if not rows or platform not in NAMES:
             continue
-        lines += [f'### {NAMES[platform]}', '', '| 动作 | 时段 | 结果 |', '| --- | --- | --- |']
-        for (action, hour), counts in sorted(rows.items()):
-            lines.append(f'| {action} | {hour} | {" · ".join(f"{key} {value}" for key, value in sorted(counts.items()))} |')
+        lines += [f'### {NAMES[platform]}', '', '| 动作 | 方式 | 时段 | 结果 |', '| --- | --- | --- | --- |']
+        for (action, route, hour), counts in sorted(rows.items()):
+            lines.append(f'| {action} | {route} | {hour} | {" · ".join(f"{key} {value}" for key, value in sorted(counts.items()))} |')
         lines.append('')
     if broken_lines:
         lines.append(f'日志里有 {broken_lines} 行读不了，已跳过')

@@ -517,7 +517,10 @@ def test_every_command_the_runner_builds_parses_with_real_cli(runner, monkeypatc
         if args[0] == 'feed':
             return page([card(9)], 'n'), None
         if args[0] == 'collect':
-            return json.dumps({**card(1), 'subtitles': {'status': 'available'}}), None
+            identity = args[args.index('--url') + 1].rsplit('/', 1)[1]
+            if identity == '2':
+                return json.dumps(dict(card(2), contentType='normal', images=['a', 'b'])), None
+            return json.dumps(dict(card(identity), subtitles={'status': 'available'})), None
         return page([card(1), {**card(2), 'contentType': 'normal', 'images': ['a', 'b']}]), None
     built = fake_cli(runner, monkeypatch, respond)
     runner.run_platform(state, CONFIG, 'dy')
@@ -782,3 +785,70 @@ def test_tick_ignores_unrelated_sessions(runner, monkeypatch):
     runner.run_due(state, CONFIG)
     assert [a[0] for a in calls] == ['session', 'search']
     assert state['batches'] == 1 and runner.closes == []
+
+
+def test_xhs_refresh_shares_two_slots_and_uses_latest_card_url(runner, monkeypatch):
+    state = runner.fresh_state()
+    topic = CONFIG['topics'][0]
+    note = dict(card(1), id='xhs:1', platform='xhs', contentType='note', url='old', images=['cover'])
+    meta, _ = runner.archive(state, topic, 'k', note, 6)
+    runner.archive(state, topic, 'k', dict(note, url='fresh'), 6)
+    videos = [dict(card(i), id=f'xhs:{i}', platform='xhs') for i in (2, 3)]
+    for item in videos:
+        runner.archive(state, topic, 'k', item, 10)
+
+    def respond(args):
+        if args[0] == 'collect':
+            url = args[args.index('--url') + 1]
+            result = dict(note, url='detail', contentType='normal', text='图文内容', images=['a', 'b']) if url == 'fresh' else videos[0]
+            return json.dumps([result]), None
+        assert args[0] == 'ocr'
+        assert json.loads(Path(args[args.index('--input') + 1]).read_text())['items'][0]['text'] == '图文内容'
+        return json.dumps(dict(id='xhs:1', ocr=dict(text='图片内容'))), None
+
+    calls = fake_cli(runner, monkeypatch, respond)
+    runner.process(runner.Session(state, dict(CONFIG, transcribe_without_subtitles=0), 'xhs', 12))
+    assert [a[0] for a in calls] == ['collect', 'collect', 'ocr']
+    assert 'fresh' in calls[0] and videos[0]['url'] in calls[1]
+    assert meta['type'] == 'normal' and meta['url'] == 'detail' and meta['ocr']
+    assert '图文内容' in (Path(meta['folder']) / '正文.md').read_text()
+
+
+def test_wrong_detail_cannot_replace_card_or_retry_forever(runner, monkeypatch):
+    state = runner.fresh_state()
+    meta, _ = runner.archive(state, CONFIG['topics'][0], 'k', card(1), 9)
+    calls = fake_cli(runner, monkeypatch, lambda args: (json.dumps([card(2)]), None))
+    for _ in range(4):
+        runner.refresh(runner.Session(state, CONFIG, 'dy', 24))
+        runner.clock_state['t'] += runner.DAY
+    assert len(calls) == 3 and meta['detail_failures'] == 3 and not meta['detail']
+    assert list(state['items']) == ['dy:1'] and not runner.detail_due(meta)
+
+
+def test_interrupted_detail_does_not_cost_a_retry(runner, monkeypatch):
+    state = runner.fresh_state()
+    meta, _ = runner.archive(state, CONFIG['topics'][0], 'k', card(1), 9)
+    fake_cli(runner, monkeypatch, lambda args: ('', {'code': 'BUDGET_EXHAUSTED'}))
+    with pytest.raises(runner.Stop):
+        runner.refresh(runner.Session(state, CONFIG, 'dy', 24))
+    assert not meta.get('detail_failures') and runner.detail_due(meta)
+
+
+def test_report_counts_saved_records_and_separates_routes(runner):
+    state = runner.fresh_state()
+    runner.platform_state(state, 'dy')['collected'] = 99
+    runner.archive(state, CONFIG['topics'][0], 'k', card(1), 9, full=True)
+    runner.store_processed(state, 'transcribe', [dict(id='dy:1', transcript={'text': '内容'})])
+    for route in ['human', 'api', None]:
+        runner.log('action', platform='dy', action='search', browse=route)
+    runner.write_reports(state, CONFIG)
+    text = runner.REPORT.read_text()
+    assert '| 抖音 | 1 | 1 | 1 | 0 |' in text and '| 99 |' not in text
+    assert all(f'| search | {name} |' in text for name in ['页面', '接口', '未记录'])
+
+
+def test_calibration_reschedules_to_end_when_remainder_too_small(runner):
+    info = runner.platform_state(runner.fresh_state(), 'bili')
+    info.update(calibration_left=7, calibration_until=datetime.now().timestamp() + runner.DAY)
+    runner.schedule_next(info, CONFIG)
+    assert info['next_run_at'] == info['calibration_until']
