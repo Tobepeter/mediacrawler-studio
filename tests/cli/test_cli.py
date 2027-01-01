@@ -628,3 +628,12 @@ def test_unexpected_error_says_where_without_leaking_its_text():
     except TypeError as error:
         assert place_of(error).startswith('程序没料到的错误：TypeError，在 desktop/browse/douyin/look.py:')
     assert place_of(ValueError('https://x?token=1')) == '程序没料到的错误：ValueError'
+
+
+def test_worker_imports_project_var_from_scheduler_directory(tmp_path, monkeypatch):
+    # 模拟 launchd 在 / 启动，调用目录里的同名包不能影响 worker 导入
+    (tmp_path / 'var').mkdir()
+    monkeypatch.chdir(tmp_path)
+    fake_worker(monkeypatch, 'from var import crawler_type_var; import json; print(json.dumps({"type":"complete","items":[]}))')
+    assert run(request(tmp_path / 'data', headless=True)) == []
+    assert Path.cwd() == tmp_path

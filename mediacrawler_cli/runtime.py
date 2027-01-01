@@ -246,7 +246,10 @@ def run(request):
         request_path = run_dir / 'request.json'
         atomic_json(request_path, request)
         command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-m', 'mediacrawler_cli']
-        process = subprocess.Popen(command + ['_worker', str(request_path)], stdout=subprocess.PIPE, text=True, start_new_session=True)
+        # python -m 在导入前就把启动目录加入 sys.path。launchd 默认从 / 启动，/var 会遮住源码的 var.py。
+        worker_dir = None if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1]
+        process = subprocess.Popen(command + ['_worker', str(request_path)], cwd=worker_dir, stdout=subprocess.PIPE,
+                                   text=True, start_new_session=True)
         if threading.current_thread() is threading.main_thread() and sys.platform != 'win32':
             previous = {sig: signal.signal(sig, ask_to_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         parent = psutil.Process(process.pid)

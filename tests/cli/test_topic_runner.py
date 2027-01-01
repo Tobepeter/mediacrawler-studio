@@ -852,3 +852,16 @@ def test_calibration_reschedules_to_end_when_remainder_too_small(runner):
     info.update(calibration_left=7, calibration_until=datetime.now().timestamp() + runner.DAY)
     runner.schedule_next(info, CONFIG)
     assert info['next_run_at'] == info['calibration_until']
+
+
+def test_platform_error_keeps_only_worker_location(runner, monkeypatch):
+    error = {'code': 'PLATFORM_ERROR', 'message': '程序没料到的错误：ImportError，在 desktop/crawler.py:22'}
+    fake_cli(runner, monkeypatch, lambda args: ('', error), used=0)
+    state = runner.fresh_state()
+    runner.run_platform(state, CONFIG, 'dy')
+    events = [json.loads(line) for line in runner.LOG.read_text().splitlines()]
+    action = next(event for event in events if event['event'] == 'action')
+    assert action['location'] == 'ImportError desktop/crawler.py:22'
+    assert action['location'] in state['platforms']['dy']['pause_reason']
+    assert runner.error_location(dict(error, message=error['message'] + '?secret=example')) is None
+    assert runner.error_location(dict(error, message='https://example.org/private')) is None

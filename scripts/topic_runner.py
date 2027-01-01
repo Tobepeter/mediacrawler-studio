@@ -200,6 +200,15 @@ def run_cli(args, timeout):
     return result.returncode, result.stdout, error
 
 
+def error_location(error):
+    """只接收 worker 生成的异常类型和项目内行号，不记录原始报错或平台链接。"""
+    if error.get('code') != 'PLATFORM_ERROR':
+        return None
+    match = re.fullmatch(r'程序没料到的错误：([A-Za-z_]\w*)，在 ((?:desktop|mediacrawler_cli|media_platform)/[\w/]+\.py:\d+)',
+                         str(error.get('message') or ''))
+    return ' '.join(match.groups()) if match else None
+
+
 def reported_usage():
     """run-summary 里的实际用量；没报、报得不完整或不是非负整数就返回 None，按用量未知处理"""
     total = (LAST_SUMMARY.get('usage') or {}).get('total')
@@ -715,7 +724,7 @@ class Session:
         save_json(STATE, self.state)
         log('action', platform=self.platform, session=self.id, action=args[0], allowance=allowance, used=usage, unknown=unknown,
             groups=(LAST_SUMMARY.get('usage') or {}).get('groups'), run_id=LAST_SUMMARY.get('run_id'),
-            browse=LAST_SUMMARY.get('browse'),
+            browse=LAST_SUMMARY.get('browse'), location=error_location(top),
             started=datetime.fromtimestamp(started).isoformat(timespec='seconds'), seconds=round(now() - started), code=top.get('code'))
         if message:
             notify(message)
@@ -750,7 +759,9 @@ class Session:
             return Stop('这一轮时间到了'), None
         info['failures'] += 1
         minutes = min(30 * 2 ** (info['failures'] - 1), 8 * 60)
-        hold(info, minutes * 60, f'失败 {info["failures"]} 次（{code}），暂停 {minutes} 分钟')
+        location = error_location(error)
+        detail = f'{code} · {location}' if location else code
+        hold(info, minutes * 60, f'失败 {info["failures"]} 次（{detail}），暂停 {minutes} 分钟')
         return Stop(info['pause_reason']), None
 
 
