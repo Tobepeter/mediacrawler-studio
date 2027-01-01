@@ -51,6 +51,8 @@ RISK = {'SEARCH_VERIFICATION_REQUIRED', 'VERIFICATION_REQUIRED'}  # 平台新要
 COOLDOWN = {'RATE_COOLDOWN'}  # 本机还在上次出事的冷却里，不算新出事
 LOCAL_QUOTA = {'RATE_LIMITED', 'RATE_WAIT_EXCEEDED'}
 AUTH = 'AUTH_REQUIRED'
+LOCAL_START_DELAYS = (900, 1800, 3600)  # 本地启动失败，按检查周期退让，最多一小时
+LOCAL_BUSY = {'WINDOW_IN_USE', 'PROFILE_BUSY', 'RESTING'}
 ENDED = {'BUDGET_EXHAUSTED', 'DEADLINE_REACHED'}  # 预算或时间到了，正常收尾
 # 逐条结果里这些只是这一条没成，不影响这一轮
 SOFT = {'PARTIAL_RESULT', 'unavailable', 'no_speech', 'no_audio', 'audio_unavailable', 'unsupported', 'no_text', 'no_images', 'video'}
@@ -666,6 +668,7 @@ class Session:
         quiet = quiet_starts(config, datetime.now())
         self.stop_at = min(now() + SESSION_SECONDS, quiet or math.inf)
         self.reason, self.exhausted, self.pending = '', False, False
+        self.retry_at = None
         self.new_relevant, self.processed = 0, 0
         self.processing = False
         self.feed_left = max(2, int(budget * FEED_SHARE))
@@ -710,6 +713,9 @@ class Session:
         started = now()
         _, stdout, error = run_cli(full, timeout)
         usage = reported_usage()
+        if not LAST_SUMMARY and error.get('code') == 'PROFILE_BUSY':
+            # 未取得资料锁时 CLI 在启动 worker 前就退出，没有 run-summary。
+            usage = 0
         unknown = usage is None
         if unknown:
             usage, self.unknown = allowance, True
@@ -735,6 +741,7 @@ class Session:
         code = error.get('code') or ''
         info = self.info
         if not code or code in SOFT:
+            info.pop('start_failures', None)
             return None, None
         if code not in ENDED:
             self.failed = code  # 这一轮不算干净，后面再正常收尾也盖不掉
@@ -757,9 +764,24 @@ class Session:
             return Stop('预算用完'), None
         if code == 'DEADLINE_REACHED':
             return Stop('这一轮时间到了'), None
-        info['failures'] += 1
-        minutes = min(30 * 2 ** (info['failures'] - 1), 8 * 60)
         location = error_location(error)
+        retry_after = int(error.get('retry_after') or 0)
+        if code in LOCAL_BUSY:
+            reason = '浏览器休息中' if code == 'RESTING' else '采集窗口正在使用'
+            hold(info, max(900, retry_after), reason)
+            self.retry_at = info['paused_until']
+            return Stop(reason), None
+        # 仅当整轮确定没有发生访问，且错误能定位到本地启动时，才缩短等待。
+        startup = code == 'BROWSER_START_FAILED' or (location and location.startswith(('ImportError ', 'ModuleNotFoundError ')))
+        if startup and not self.used and not self.unknown:
+            count = info['start_failures'] = info.get('start_failures', 0) + 1
+            delay = LOCAL_START_DELAYS[min(count, len(LOCAL_START_DELAYS)) - 1]
+            reason = f'本机启动失败 {count} 次（{location or code}）'
+            hold(info, max(delay, retry_after), reason)
+            self.retry_at = info['paused_until']
+            return Stop(reason), f'{NAMES[self.platform]}{reason}' if count == 1 else None
+        info['failures'] += 1
+        minutes = min(30 * 2 ** min(info['failures'] - 1, 4), 8 * 60)
         detail = f'{code} · {location}' if location else code
         hold(info, minutes * 60, f'失败 {info["failures"]} 次（{detail}），暂停 {minutes} 分钟')
         return Stop(info['pause_reason']), None
@@ -1210,6 +1232,7 @@ def run_platform(state, config, platform):
     log('session', platform=platform, session=session.id, budget=session.budget, used=session.used, unknown=session.unknown,
         new_relevant=session.new_relevant, processed=session.processed, exhausted=session.exhausted, pending=session.pending,
         reason=session.reason, clean=clean)
+    return session.retry_at
 
 
 def occupied(platform):
@@ -1226,13 +1249,16 @@ def occupied(platform):
     return None
 
 
-def schedule_next(info, config):
+def schedule_next(info, config, retry_at=None):
     """这个平台下一轮的时间：头几轮 30 到 60 分钟，之后中位 2.4 小时、夹在 1.5 到 4 小时；落进静默时段就挪到结束后"""
-    if info['sessions_run'] < EARLY_SESSIONS:
-        delay = random.uniform(30, 60) * 60
+    if retry_at is not None:
+        moment = datetime.fromtimestamp(retry_at)
     else:
-        delay = min(max(random.lognormvariate(math.log(2.4 * 3600), 0.3), 1.5 * 3600), 4 * 3600)
-    moment = datetime.now() + timedelta(seconds=delay)
+        if info['sessions_run'] < EARLY_SESSIONS:
+            delay = random.uniform(30, 60) * 60
+        else:
+            delay = min(max(random.lognormvariate(math.log(2.4 * 3600), 0.3), 1.5 * 3600), 4 * 3600)
+        moment = datetime.now() + timedelta(seconds=delay)
     if in_quiet(config, moment):
         end = moment.replace(hour=config['quiet_hours'][1], minute=0, second=0)
         if end <= moment:
@@ -1252,6 +1278,7 @@ def run_due(state, config, only=None, manual=False):
         if index:
             pause()
         info = platform_state(state, platform)
+        retry_at = None
         try:
             if not manual and now() >= info['paused_until'] and not in_quiet(config, datetime.now()):
                 reason = occupied(platform)
@@ -1259,7 +1286,7 @@ def run_due(state, config, only=None, manual=False):
                     log('skip', platform=platform, reason=reason)
                     info['next_run_at'] = now() + 900
                     continue
-            run_platform(state, config, platform)
+            retry_at = run_platform(state, config, platform)
         except OSError as error:
             # 多半是状态存不下：不能再继续跑，免得记不住预算和暂停
             log('crash', platform=platform, error=f'{type(error).__name__}: {error}'[:300])
@@ -1268,7 +1295,7 @@ def run_due(state, config, only=None, manual=False):
             log('crash', platform=platform, error=f'{type(error).__name__}: {error}'[:300])
             info['failures'] += 1
             hold(info, min(30 * 2 ** (info['failures'] - 1), 8 * 60) * 60, f'脚本出错（{type(error).__name__}）')
-        schedule_next(info, config)
+        schedule_next(info, config, retry_at)
         state['batches'] += 1
         save_json(STATE, state)
     if due:
@@ -1291,6 +1318,8 @@ def outcome(code):
         return '掉登录'
     if code in LOCAL_QUOTA:
         return '本机额度'
+    if code in LOCAL_BUSY:
+        return '休息或占用'
     if code in ENDED:
         return '预算或时间到'
     return '部分没成' if code in SOFT else '其他'

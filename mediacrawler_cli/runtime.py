@@ -225,7 +225,6 @@ def run(request):
         if visiting and not request.get('no_throttle'):
             usage = {'groups': {}, 'total': 0, 'budget': request.get('action_budget')}
             refuse_early(request, run_id)
-            usage = None
         if visiting and resident and request['browse'] == 'human':
             give_way(chrome.read(chrome.session_path(root, request['platform'], profile.name)), run_id, waiting_until)
         # 常驻浏览器由这里（而不是 worker）启动：worker 退出时会结束自己的子进程，浏览器和看门进程要活得比一条命令久
@@ -248,6 +247,8 @@ def run(request):
         command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-m', 'mediacrawler_cli']
         # python -m 在导入前就把启动目录加入 sys.path。launchd 默认从 / 启动，/var 会遮住源码的 var.py。
         worker_dir = None if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1]
+        # worker 启动前让位或浏览器打不开，访问数确定为零。启动后须等 worker 报告实际用量。
+        usage = None
         process = subprocess.Popen(command + ['_worker', str(request_path)], cwd=worker_dir, stdout=subprocess.PIPE,
                                    text=True, start_new_session=True)
         if threading.current_thread() is threading.main_thread() and sys.platform != 'win32':

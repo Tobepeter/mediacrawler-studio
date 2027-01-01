@@ -185,7 +185,7 @@ def looking(tmp_path, monkeypatch, lock_timeout=0):
             'timeout': 60, 'format': 'jsonl', 'browse': 'auto'}
 
 
-def test_gives_way_when_the_user_is_using_the_window(tmp_path, monkeypatch):
+def test_gives_way_when_the_user_is_using_the_window(tmp_path, monkeypatch, capsys):
     from mediacrawler_cli import runtime
     request = looking(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime.chrome, 'in_use', lambda state: True)
@@ -196,6 +196,9 @@ def test_gives_way_when_the_user_is_using_the_window(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.chrome, 'ensure', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError()))
     with pytest.raises(CLIError, match='BROWSER_START_FAILED'):
         runtime.run({**request, 'browse': 'api'})
+    summaries = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{')]
+    assert [item['error'] for item in summaries] == ['WINDOW_IN_USE', 'BROWSER_START_FAILED']
+    assert all(item['usage_complete'] and item['usage']['total'] == 0 for item in summaries)
 
 
 def test_waits_for_the_user_when_asked(tmp_path, monkeypatch):

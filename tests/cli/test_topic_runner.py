@@ -865,3 +865,57 @@ def test_platform_error_keeps_only_worker_location(runner, monkeypatch):
     assert action['location'] in state['platforms']['dy']['pause_reason']
     assert runner.error_location(dict(error, message=error['message'] + '?secret=example')) is None
     assert runner.error_location(dict(error, message='https://example.org/private')) is None
+
+
+def test_zero_visit_import_failure_retries_on_local_schedule(runner, monkeypatch):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    error = {'code': 'PLATFORM_ERROR', 'message': '程序没料到的错误：ImportError，在 desktop/crawler.py:22'}
+    notices = []
+    monkeypatch.setattr(runner, 'notify', notices.append)
+    fake_cli(runner, monkeypatch, lambda args: ('', error), used=0)
+    for seconds in [900, 1800, 3600, 3600]:
+        runner.run_due(state, CONFIG, manual=True)
+        assert info['next_run_at'] == info['paused_until'] == runner.now() + seconds
+        assert info['failures'] == 0 and info['budget'] == 24 and not state['incidents']
+        runner.clock_state['t'] += seconds
+    assert len(notices) == 1
+    fake_cli(runner, monkeypatch, lambda args: (page([]), None))
+    runner.run_due(state, CONFIG, manual=True)
+    assert not info.get('start_failures')
+
+
+@pytest.mark.parametrize('code', ['WINDOW_IN_USE', 'PROFILE_BUSY', 'RESTING'])
+def test_busy_or_rest_is_not_a_failed_round(runner, monkeypatch, code):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    fake_cli(runner, monkeypatch, lambda args: ('', {'code': code, 'retry_after': 2700}), used=0)
+    runner.run_due(state, CONFIG, manual=True)
+    assert info['next_run_at'] == info['paused_until'] == runner.now() + 2700
+    assert not info['failures'] and not info.get('start_failures') and not state['incidents']
+
+
+@pytest.mark.parametrize('used, message', [(None, 'ImportError'), (1, 'ImportError'), (0, 'TimeoutError')])
+def test_unknown_or_nonlocal_error_does_not_take_short_retry(runner, monkeypatch, used, message):
+    state = runner.fresh_state()
+    error = {'code': 'PLATFORM_ERROR', 'message': f'程序没料到的错误：{message}，在 desktop/crawler.py:22'}
+    fake_cli(runner, monkeypatch, lambda args: ('', error), used=used)
+    runner.run_due(state, CONFIG, manual=True)
+    info = runner.platform_state(state, 'dy')
+    assert info['failures'] == 1 and not info.get('start_failures')
+
+
+def test_local_retry_respects_quiet_hours(runner):
+    info = runner.platform_state(runner.fresh_state(), 'dy')
+    runner.schedule_next(info, {'quiet_hours': [2, 7]}, datetime(2027, 1, 2, 2, 10).timestamp())
+    assert datetime.fromtimestamp(info['next_run_at']).hour == 7
+
+
+def test_profile_lock_conflict_before_worker_does_not_spend_allowance(runner, monkeypatch):
+    state = runner.fresh_state()
+    info = runner.platform_state(state, 'dy')
+    info.update(calibration_left=16, calibration_until=runner.now() + runner.DAY)
+    fake_cli(runner, monkeypatch, lambda args: ('', {'code': 'PROFILE_BUSY'}), used=None)
+    runner.run_platform(state, CONFIG, 'dy')
+    assert runner.used_today(info) == 0 and info['calibration_left'] == 16
+    assert not info['sessions'][-1]['unknown']
